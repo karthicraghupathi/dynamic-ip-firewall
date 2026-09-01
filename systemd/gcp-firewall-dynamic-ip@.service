@@ -1,0 +1,48 @@
+# Template unit. The instance name (%i) is the gcloud configuration to use,
+# which also selects the account and project:
+#     systemctl enable --now gcp-firewall-dynamic-ip@account1.timer
+#
+# Run one instance per GCP account. Each gets its own env file and its own
+# cached-IP state file, so accounts never interfere with one another.
+
+[Unit]
+Description=Update GCP firewall rules with current public IP (config: %i)
+Documentation=https://github.com/karthicraghupathi/gcp-firewall-dynamic-ip
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=gcpfw
+Group=gcpfw
+
+# gcloud honors CLOUDSDK_ACTIVE_CONFIG_NAME per-process, so the script never
+# calls `gcloud config configurations activate` and never mutates global state.
+Environment=CLOUDSDK_ACTIVE_CONFIG_NAME=%i
+Environment=CLOUDSDK_CONFIG=/etc/gcp-firewall-dynamic-ip/gcloud
+Environment=CLOUDSDK_CORE_DISABLE_USAGE_REPORTING=true
+
+# Must define FIREWALL_RULES="rule-a rule-b"
+EnvironmentFile=/etc/gcp-firewall-dynamic-ip/%i.env
+
+# Creates and passes /var/lib/gcp-firewall-dynamic-ip as $STATE_DIRECTORY,
+# where updater.sh caches the last successfully applied IP.
+StateDirectory=gcp-firewall-dynamic-ip
+StateDirectoryMode=0750
+
+ExecStart=/opt/gcp-firewall-dynamic-ip/updater.sh
+
+# gcloud writes its own logs and cache beneath CLOUDSDK_CONFIG.
+ReadWritePaths=/etc/gcp-firewall-dynamic-ip/gcloud
+
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+ProtectKernelTunables=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+
+# Deliberately no [Install] section: this service is triggered by its timer,
+# never enabled on its own.
