@@ -142,6 +142,14 @@ sourced. All confirmed passing on 2026-09-01 — 13 assertions, 0 failures.
   ranges on that rule are discarded. Use rules dedicated to this purpose.
 - **The service unit has no `[Install]` section** by design: enable the timer instance,
   not the service.
+- **`ProtectHome=true` hides `/root`, not just `/home`.** It also hides `/run/user`, and it
+  applies even when the service runs as root. This is why `CLOUDSDK_CONFIG` points at
+  `/etc/gcp-firewall-dynamic-ip/gcloud` rather than a home directory. Moving it under
+  `/root` makes the credentials invisible to the service, and the symptom is a gcloud
+  authentication error rather than a permission error.
+- **Running as root is a documented alternative**, not a broken configuration. The `User=`
+  and `Group=` lines carry a comment saying so. If someone reports the units failing,
+  check whether they commented those out and also moved `CLOUDSDK_CONFIG`.
 
 ## Operational model
 

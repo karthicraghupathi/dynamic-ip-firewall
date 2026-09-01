@@ -256,6 +256,42 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now gcp-firewall-dynamic-ip@account1.timer
 ```
 
+#### Running as root instead
+
+The steps above use a dedicated `gcpfw` user. That is the default, but it is not
+required, and plenty of comparable daemons run as root.
+
+The service user is worth understanding before you decide. It does not protect the
+service-account key, because the updater has to read that key to work. What it protects
+is everything else: if `curl`, `gcloud`, or the script is ever exploited, the attacker
+holds an account with no shell and no sudo rather than holding root. What actually bounds
+the damage from a stolen key is the IAM role, and that is the same either way.
+
+To run as root, comment out these two lines in the service unit:
+
+```ini
+# User=gcpfw
+# Group=gcpfw
+```
+
+Then skip the `useradd` step, and drop `-u gcpfw` from the authentication commands while
+keeping `CLOUDSDK_CONFIG` set:
+
+```bash
+sudo CLOUDSDK_CONFIG=/etc/gcp-firewall-dynamic-ip/gcloud \
+  gcloud config configurations create account1
+```
+
+> [!WARNING]
+> Keep `CLOUDSDK_CONFIG` at `/etc/gcp-firewall-dynamic-ip/gcloud` even as root. The unit
+> sets `ProtectHome=true`, which makes `/home`, `/root`, and `/run/user` unreadable to the
+> service **even when it runs as root**. Credentials written to `/root/.config/gcloud`
+> would be invisible, and the failure reads as an authentication error rather than a
+> permissions one.
+
+The rest of the sandboxing still applies to a root service. `ProtectSystem=strict`,
+`PrivateTmp`, and the other `Protect*` directives constrain root as well.
+
 Add another account by creating another `.env` file and enabling another instance:
 
 ```bash

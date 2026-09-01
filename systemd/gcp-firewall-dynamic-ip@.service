@@ -13,6 +13,17 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
+
+# Runs as a dedicated unprivileged user. If you would rather run as root, as
+# ddclient and similar daemons do, comment out both lines below. The rest of the
+# hardening still applies: ProtectSystem, PrivateTmp and the Protect* directives
+# constrain a root service too. What you give up is NoNewPrivileges having much
+# meaning, and containment if curl, gcloud or the script itself is exploited.
+#
+# Either way, leave CLOUDSDK_CONFIG under /etc. ProtectHome=true below makes
+# /home, /root and /run/user unreadable even to root, so credentials placed in
+# /root/.config/gcloud would be invisible to this service and the failure would
+# look like a confusing auth error.
 User=gcpfw
 Group=gcpfw
 
