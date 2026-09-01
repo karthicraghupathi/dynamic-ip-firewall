@@ -1,6 +1,31 @@
 # GCP Firewall Update for Dynamic IPs
 
-A simple script to update firewall rules on GCP for dynamic IPs.
+A small script that keeps GCP firewall rules pointed at your current public IP, for hosts
+on a dynamic (ISP-assigned) address.
+
+It resolves this host's public IP, compares it against a cached value, and — only when the
+IP has actually changed — rewrites `--source-ranges` on the firewall rules you name to
+`<your-ip>/32`. When nothing changed it makes no API calls at all.
+
+Supports multiple GCP accounts side by side: each gets its own gcloud configuration, its
+own rule list, and its own cached-IP file.
+
+## How it works
+
+```
+1. Resolve public IP        try each URL in IP_RESOLVERS until one returns a valid IPv4
+2. Compare to cache         same as last successful run? exit 0, do nothing
+3. Update each rule         gcloud compute firewall-rules update <rule> --source-ranges=<ip>/32
+4. Write cache              only after EVERY rule succeeded
+```
+
+Step 4 is deliberate: if any rule fails, the cache is left untouched so the next run
+retries rather than recording a partial update as done.
+
+> [!IMPORTANT]
+> The script **updates existing rules; it never creates them.** Every rule you name must
+> already exist, and its source ranges are **replaced wholesale** — any other ranges on
+> that rule are discarded. Point this at firewall rules dedicated to the purpose.
 
 ## Setup Service Account
 
@@ -18,13 +43,16 @@ A simple script to update firewall rules on GCP for dynamic IPs.
 - Click **Create Role**.
 - Name the role (e.g., `FirewallUpdater`).
 - Add the following permissions:
-  - `compute.firewalls.create`
-  - `compute.firewalls.delete`
   - `compute.firewalls.get`
   - `compute.firewalls.list`
   - `compute.firewalls.update`
   - `compute.networks.updatePolicy`
 - Save the role.
+
+> [!NOTE]
+> Those four are all the script itself needs. The optional verification step below also
+> creates and deletes a throwaway rule; if you want to run it, add
+> `compute.firewalls.create` and `compute.firewalls.delete` temporarily, then remove them.
 
 ### Assign Permissions to the Service Account
 
@@ -32,8 +60,9 @@ A simple script to update firewall rules on GCP for dynamic IPs.
 - Click **Add**.
 - Add the service account email.
 - Assign the custom role (e.g., `FirewallUpdater`).
-- If using predefined roles: **Assign the Compute Network Admin** role, which includes:
--- `compute.firewalls.*` (All permissions for managing firewalls).
+- If using predefined roles: assign **Compute Network Admin**, which includes
+  `compute.firewalls.*` (all permissions for managing firewalls). This is considerably
+  broader than the custom role above.
 
 ### Authenticate the Google Cloud SDK
 
@@ -60,9 +89,13 @@ On the machine where the script will run:
   gcloud config set project [PROJECT_ID]
   ```
 
+> [!WARNING]
+> The service account key is a credential. Keep it outside this repository, readable only
+> by the user the updater runs as.
+
 ### Verify the Setup
 
-Run a dry-run of the gcloud compute firewall-rules command to ensure the permissions are correctly configured:
+Confirm the permissions are configured correctly:
 
 ```bash
 gcloud compute firewall-rules list
@@ -71,7 +104,7 @@ gcloud compute firewall-rules list
 Attempt creating a temporary firewall rule:
 
 ```bash
-gcloud compute firewall-rules create test-rule --allow tcp:80 --source-ranges="1.2.3.4" --network default
+gcloud compute firewall-rules create test-rule --allow tcp:80 --source-ranges="1.2.3.4/32" --network default
 ```
 
 If it works, delete the rule:
@@ -90,7 +123,10 @@ A configuration in gcloud stores:
 - Compute region/zone.
 - Other SDK settings.
 
-You can switch between configurations to operate in different accounts or projects.
+The updater selects a configuration through the `CLOUDSDK_ACTIVE_CONFIG_NAME` environment
+variable, which `gcloud` honors per-process. The script therefore **never** runs
+`gcloud config configurations activate` and never changes your global gcloud state — which
+is what makes it safe to run several instances at once against different accounts.
 
 ### Create a New Configuration for Each Account
 
@@ -121,14 +157,6 @@ gcloud config set compute/region [REGION]
 gcloud config set compute/zone [ZONE]
 ```
 
-### Switch Between Configurations
-
-To use a specific account or project, activate its configuration:
-
-```bash
-gcloud config configurations activate [CONFIG_NAME]
-```
-
 ### List Configurations
 
 To view all configurations and their current settings:
@@ -139,41 +167,120 @@ gcloud config configurations list
 
 ## Environment Variables
 
-Use the following environment variables to pass configuration names to the script:
+**Required:**
 
-- `CLOUDSDK_ACTIVE_CONFIG_NAME` - Sets the configuration the script must use to make updates.
-- `FIREWALL_RULES` - An array of firewall rule names that will be updated to use the new IP.
+| Variable | Meaning |
+|---|---|
+| `CLOUDSDK_ACTIVE_CONFIG_NAME` | The gcloud configuration to use. Selects the account and project. |
+| `FIREWALL_RULES` | Space-separated list of firewall rule names to update, e.g. `"rule1 rule2"`. |
 
-To run the script manually, run this:
+**Optional:**
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `STATE_DIRECTORY` | the script's own directory | Where the cached-IP file is written. systemd sets this automatically. |
+| `IP_RESOLVERS` | `https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com` | Space-separated URLs that each return a bare IPv4 address, tried in order. |
+
+The cache file is named per configuration — `publicip-<CLOUDSDK_ACTIVE_CONFIG_NAME>.txt` —
+so accounts never overwrite each other's state. These files are gitignored.
+
+To set the variables for a manual run:
 
 ```bash
 export CLOUDSDK_ACTIVE_CONFIG_NAME=account1
 export FIREWALL_RULES="rule1 rule2"
 ```
 
-There is a helper script `setup_env.sh` that you can modify to set the appropriate configuration. Run this script everytime to setup your environment before calling the main script to update the IP address.
+There is a helper script `setup_env.sh` you can edit with your own values. It is meant to
+be `source`d, not executed.
 
 ## Usage
 
 ### Manual
 
-- Ensure you've completed the steps listed above to setup the service account in Google Cloud Console.
-- Clone the repository first:
+- Complete the service account setup above.
+- Clone the repository:
   ```bash
-  git clone https://github.com/karthicraghupathi/gcp-firewall-dynamic-ip.git /var/tasks
+  git clone https://github.com/karthicraghupathi/gcp-firewall-dynamic-ip.git /var/tasks/gcp-firewall-dynamic-ip
+  cd /var/tasks/gcp-firewall-dynamic-ip
   ```
-- Then modify `setup_env.sh` with the appropriate values and run it:
+- Edit `setup_env.sh` with your values and source it:
   ```bash
   source ./setup_env.sh
   ```
-- Finally run the script to update the IPs:
+- Run the updater:
+  ```bash
+  ./updater.sh
+  ```
+
+The script writes all diagnostics to stderr and exits non-zero if the IP cannot be
+determined or if any rule fails to update.
+
+### Automation with systemd (recommended)
+
+The `systemd/` directory contains a templated service and timer. The instance name is the
+gcloud configuration name, so you run one timer per GCP account. systemd provides the
+state directory, keeps logs in the journal, and runs the updater as an unprivileged user
+under a hardened sandbox.
+
+Install:
+
 ```bash
-./updater.sh
+# Dedicated unprivileged user
+sudo useradd --system --no-create-home --shell /usr/sbin/nologin gcpfw
+
+# Script
+sudo install -d /opt/gcp-firewall-dynamic-ip
+sudo install -m 0755 updater.sh /opt/gcp-firewall-dynamic-ip/updater.sh
+
+# gcloud home and per-account env files
+sudo install -d -o gcpfw -g gcpfw -m 0750 /etc/gcp-firewall-dynamic-ip/gcloud
+printf 'FIREWALL_RULES="rule1 rule2"\n' \
+  | sudo tee /etc/gcp-firewall-dynamic-ip/account1.env > /dev/null
+sudo chmod 0640 /etc/gcp-firewall-dynamic-ip/account1.env
+
+# Authenticate as the gcpfw user, into that gcloud home
+sudo -u gcpfw CLOUDSDK_CONFIG=/etc/gcp-firewall-dynamic-ip/gcloud \
+  gcloud config configurations create account1
+sudo -u gcpfw CLOUDSDK_CONFIG=/etc/gcp-firewall-dynamic-ip/gcloud \
+  CLOUDSDK_ACTIVE_CONFIG_NAME=account1 \
+  gcloud auth activate-service-account --key-file=/path/to/key.json
+sudo -u gcpfw CLOUDSDK_CONFIG=/etc/gcp-firewall-dynamic-ip/gcloud \
+  CLOUDSDK_ACTIVE_CONFIG_NAME=account1 \
+  gcloud config set project [PROJECT_ID]
+
+# Units
+sudo install -m 0644 systemd/gcp-firewall-dynamic-ip@.service /etc/systemd/system/
+sudo install -m 0644 systemd/gcp-firewall-dynamic-ip@.timer   /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now gcp-firewall-dynamic-ip@account1.timer
 ```
 
-### Automation
+Add another account by creating another `.env` file and enabling another instance:
 
-Use `cron` to automate changing the IP address:
+```bash
+sudo systemctl enable --now gcp-firewall-dynamic-ip@account2.timer
+```
+
+Operate and inspect:
+
+```bash
+systemctl list-timers 'gcp-firewall-dynamic-ip@*'
+systemctl start gcp-firewall-dynamic-ip@account1.service   # run once, now
+journalctl -u gcp-firewall-dynamic-ip@account1.service -f
+cat /var/lib/gcp-firewall-dynamic-ip/publicip-account1.txt
+```
+
+The timer fires every 5 minutes with a 30-second randomized delay, and `Persistent=true`
+catches up a run missed while the machine was off.
+
+> [!NOTE]
+> Enable the **timer**, not the service. The service unit has no `[Install]` section by
+> design — it exists to be triggered.
+
+### Automation with cron
+
+If you are not on systemd:
 
 ```
 # shell needs to be bash; add this to the top of the crontab
@@ -187,3 +294,10 @@ OR
 ```
 */2 * * * * /usr/bin/bash -c "source /var/tasks/gcp-firewall-dynamic-ip/setup_env.sh && /var/tasks/gcp-firewall-dynamic-ip/updater.sh"
 ```
+
+Under cron the cached-IP file is written next to the script, since `STATE_DIRECTORY` is
+unset.
+
+## License
+
+See [license.txt](license.txt).
