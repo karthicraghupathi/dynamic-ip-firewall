@@ -84,8 +84,9 @@ Optional:
 No test suite and no CI. These are the checks that exist, all verified working:
 
 ```bash
+tests/run_tests.sh                       # the suite; 23 assertions, all passing
 bash -n updater.sh setup_env.sh          # syntax check
-shellcheck updater.sh setup_env.sh       # both clean as of 2026-09-01
+shellcheck updater.sh setup_env.sh tests/run_tests.sh   # all clean as of 2026-09-01
 ```
 
 On a Linux deployment host:
@@ -96,30 +97,19 @@ systemd-analyze verify systemd/gcp-firewall-dynamic-ip@.service   # not availabl
 
 ### Testing updater.sh without touching real GCP
 
-The script shells out to `gcloud`, so shadowing `gcloud` with a stub earlier on `$PATH`
-gives a full end-to-end test with no mocking framework and no API calls. `IP_RESOLVERS`
-accepts `file://` URLs, so resolver behavior is fixture-driven too.
+`tests/run_tests.sh` is the suite. The script shells out to `gcloud`, so the tests put a
+stub `gcloud` earlier on `PATH` and drive the resolver from `file://` fixtures. That gives
+full end-to-end coverage with no API calls and no mocking framework. The stub answers
+`describe` with a direction derived from the rule name, so naming a rule `*egress*` in a
+test exercises the egress path.
 
-```bash
-mkdir -p /tmp/fw/{bin,state}
-printf '#!/usr/bin/env bash\necho "gcloud $*" >&2\nexit "${GCLOUD_EXIT:-0}"\n' > /tmp/fw/bin/gcloud
-chmod +x /tmp/fw/bin/gcloud
-printf '203.0.113.7\n' > /tmp/fw/good_ip
+Coverage: direction-aware flag selection for ingress, egress, and mixed rule sets; a rule
+whose direction cannot be read; a fresh run; an unchanged IP making zero `gcloud` calls;
+resolver fallback; total resolver failure; a failing `gcloud`; and timestamped log output.
+Every case asserts on the cache too, since "did not write the cache" is the invariant that
+makes a failed run retry.
 
-PATH=/tmp/fw/bin:$PATH \
-CLOUDSDK_ACTIVE_CONFIG_NAME=testcfg \
-FIREWALL_RULES="rule-a rule-b" \
-STATE_DIRECTORY=/tmp/fw/state \
-IP_RESOLVERS="file:///tmp/fw/good_ip" \
-  ./updater.sh
-```
-
-Behaviors worth asserting after any change: fresh run updates every rule and writes the
-cache; an unchanged IP makes zero `gcloud` calls; a junk resolver falls through to the
-next; all-resolvers-bad exits non-zero with no cache written; `GCLOUD_EXIT=1` exits
-non-zero with no cache written. Also worth asserting: log lines carry a real ISO-8601
-timestamp (see the `date` gotcha below), and `setup_env.sh` still sets both variables when
-sourced. All confirmed passing on 2026-09-01 — 13 assertions, 0 failures.
+Add a test before changing behavior. The suite is fast and needs no credentials.
 
 ## Gotchas
 
@@ -138,8 +128,14 @@ sourced. All confirmed passing on 2026-09-01 — 13 assertions, 0 failures.
   literal. It accepts `0.0.0.0` and `255.255.255.255`; it is a format check, not a
   routability check.
 - **Rules are updated, never created.** A rule named in `FIREWALL_RULES` must already
-  exist in the project, and `--source-ranges` is *replaced* wholesale — any other source
-  ranges on that rule are discarded. Use rules dedicated to this purpose.
+  exist in the project, and the range is *replaced* wholesale — any other ranges on that
+  rule are discarded. Use rules dedicated to this purpose.
+- **Ingress and egress take different flags.** Ingress rules carry `sourceRanges`, egress
+  rules carry `destinationRanges`, and gcloud rejects the wrong one. `range_flag_for()`
+  reads the direction per rule via `describe`, so `FIREWALL_RULES` can mix both. This
+  costs one extra API call per rule, but only on runs where the IP actually changed.
+  Reading the direction requires `compute.firewalls.get`, which the documented IAM role
+  already grants.
 - **The service unit has no `[Install]` section** by design: enable the timer instance,
   not the service.
 - **`ProtectHome=true` hides `/root`, not just `/home`.** It also hides `/run/user`, and it

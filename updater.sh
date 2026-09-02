@@ -15,9 +15,14 @@
 #                    own directory, matching the previous behavior.
 #   IP_RESOLVERS     space-separated URLs that each return a bare IPv4 address.
 #
-# Exits non-zero if the IP cannot be determined or any rule fails to update.
-# The cache is written ONLY after every rule update succeeds, so a partial or
-# failed run is retried on the next invocation rather than being recorded as done.
+# Handles both directions. Ingress rules get --source-ranges, egress rules get
+# --destination-ranges, and the direction is read from the API per rule, so
+# FIREWALL_RULES can mix the two freely.
+#
+# Exits non-zero if the IP cannot be determined, if a rule's direction cannot be
+# read, or if any rule fails to update. The cache is written ONLY after every
+# rule update succeeds, so a partial or failed run is retried on the next
+# invocation rather than being recorded as done.
 
 set -euo pipefail
 
@@ -78,11 +83,31 @@ fi
 
 log "public IP is $PUBLIC_IP (cached: ${CACHED_IP:-none})"
 
+# Ingress rules carry sourceRanges, egress rules carry destinationRanges, and
+# gcloud rejects the wrong flag outright. Ask the API which one this is rather
+# than making the operator label each rule in FIREWALL_RULES. Costs one extra
+# call per rule, and only on runs where the IP actually changed.
+range_flag_for() {
+  local rule=$1 direction
+  direction=$(gcloud compute firewall-rules describe "$rule" \
+    --format='value(direction)' 2>/dev/null | tr -d '[:space:]')
+  case $direction in
+    INGRESS) printf '%s' --source-ranges ;;
+    EGRESS)  printf '%s' --destination-ranges ;;
+    *) return 1 ;;
+  esac
+}
+
 failed=0
 for rule in $FIREWALL_RULES; do
-  log "updating firewall rule $rule -> ${PUBLIC_IP}/32"
+  if ! range_flag=$(range_flag_for "$rule"); then
+    log "FAILED to determine direction for $rule; skipping"
+    failed=1
+    continue
+  fi
+  log "updating firewall rule $rule (${range_flag#--}) -> ${PUBLIC_IP}/32"
   if gcloud compute firewall-rules update "$rule" \
-      --source-ranges="${PUBLIC_IP}/32" --quiet; then
+      "${range_flag}=${PUBLIC_IP}/32" --quiet; then
     log "updated $rule"
   else
     log "FAILED to update $rule"

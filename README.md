@@ -15,17 +15,22 @@ own rule list, and its own cached-IP file.
 ```
 1. Resolve public IP        try each URL in IP_RESOLVERS until one returns a valid IPv4
 2. Compare to cache         same as last successful run? exit 0, do nothing
-3. Update each rule         gcloud compute firewall-rules update <rule> --source-ranges=<ip>/32
-4. Write cache              only after EVERY rule succeeded
+3. Read each rule           direction decides --source-ranges or --destination-ranges
+4. Update each rule         gcloud compute firewall-rules update <rule> <flag>=<ip>/32
+5. Write cache              only after EVERY rule succeeded
 ```
 
-Step 4 is deliberate: if any rule fails, the cache is left untouched so the next run
+Step 5 is deliberate: if any rule fails, the cache is left untouched so the next run
 retries rather than recording a partial update as done.
 
 > [!IMPORTANT]
 > The script **updates existing rules; it never creates them.** Every rule you name must
-> already exist, and its source ranges are **replaced wholesale** — any other ranges on
-> that rule are discarded. Point this at firewall rules dedicated to the purpose.
+> already exist, and its range is **replaced wholesale** — any other ranges on that rule
+> are discarded. Point this at firewall rules dedicated to the purpose.
+
+Both directions are supported. Ingress rules have `sourceRanges` and egress rules have
+`destinationRanges`, so the script reads each rule's direction and passes the matching
+flag. You can mix both in `FIREWALL_RULES` without labelling them.
 
 ## Setup Service Account
 
@@ -193,6 +198,15 @@ export FIREWALL_RULES="rule1 rule2"
 
 There is a helper script `setup_env.sh` you can edit with your own values. It is meant to
 be `source`d, not executed.
+
+## Tests
+
+`tests/run_tests.sh` covers the script end to end with a stubbed `gcloud` and fixture
+resolvers. It makes no API calls and needs no credentials.
+
+```bash
+tests/run_tests.sh
+```
 
 ## Usage
 
