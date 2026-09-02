@@ -81,7 +81,8 @@ Optional:
 
 ## Commands
 
-No test suite and no CI. These are the checks that exist, all verified working:
+There is a test suite but no CI. Nothing runs these automatically, so run them
+yourself before committing. All verified working:
 
 ```bash
 tests/run_tests.sh                       # the suite; 23 assertions, all passing
