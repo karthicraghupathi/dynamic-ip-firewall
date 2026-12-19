@@ -52,8 +52,11 @@ ovh_reply() { printf '%s' "$2"; printf '%s' "$1"; }
 
 ovh_sha1() { if command -v sha1sum >/dev/null; then sha1sum; else shasum -a 1; fi; }
 
+fake_base=${OVH_API_BASE:-https://api.us.ovhcloud.com/1.0}
+fake_base=${fake_base%/}  # like updater.sh
+
 ovh_fake() {
-  local base=${OVH_API_BASE:-https://api.us.ovhcloud.com/1.0} path method="GET" body="" i h ts="" sig="" ak="" ck="" want now
+  local base=$fake_base path method="GET" body="" i h ts="" sig="" ak="" ck="" want now
   path=${url#"$base"}
   if [[ $path == /auth/time ]]; then
     [[ ${FAKE_AUTH_TIME:-} == fail ]] && { ovh_reply 500 '{"message":"down"}'; return; }
@@ -210,7 +213,7 @@ case $url in
     printf '%s\n' "$url" >> "$WORK/pings"
     exit 0
     ;;
-  "${OVH_API_BASE:-https://api.us.ovhcloud.com/1.0}"/*)
+  "$fake_base"/*)
     ovh_fake
     exit 0
     ;;

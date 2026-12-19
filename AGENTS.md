@@ -113,7 +113,7 @@ Required for GCP:
 
 Optional:
 
-- `STATE_DIRECTORY` — where the cached IP lives. systemd sets this automatically via
+- `STATE_DIRECTORY` — where the GCP cached IP and the OVH lock file live. systemd sets this automatically via
   `StateDirectory=`. Defaults to the script's own directory, preserving pre-systemd behavior.
 - `IP_RESOLVERS` — space-separated URLs each returning a bare IPv4 address. Defaults to
   ipify, ifconfig.me, icanhazip, tried in order. GCP takes the first valid answer. OVH
@@ -140,7 +140,7 @@ There is a test suite but no CI. Nothing runs these automatically, so run them
 yourself before committing. All verified working:
 
 ```bash
-tests/run_tests.sh                       # the suite; 350 assertions, all passing as of 2026-12-19, needs jq and flock
+tests/run_tests.sh                       # the suite; 369 assertions, all passing as of 2026-12-19, needs jq and flock
 bash -n updater.sh setup_env.sh          # syntax check
 shellcheck updater.sh setup_env.sh tests/*.sh   # all clean as of 2026-12-19
 ```

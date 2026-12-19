@@ -82,11 +82,11 @@ EOF
 | `PROVIDER` | `gcp` (default) or `ovh`. Any other value exits non-zero. |
 | `OVH_APPLICATION_KEY`, `OVH_APPLICATION_SECRET`, `OVH_CONSUMER_KEY` | The OVH API credentials. Required. They go to curl on stdin and never appear in argv or logs. |
 | `OVH_IP` | The protected IPv4 address. |
-| `OVH_SEQUENCES` | Exactly two different integers from 0 to 18 with no leading zeros, such as `"1 5"`. The first is used first. |
+| `OVH_SEQUENCES` | Exactly two different integers from 0 to 18 with no leading zeros, such as `"1 5"`. The first is used first. Sequence 19 is left for the deny-all rule, so sequences stop at 18. |
 | `HEALTHCHECK_URL` | Required in OVH mode. An `https://` URL with no quote, backslash or whitespace. |
 | `OVH_ADOPT_OPEN` | Unset, `verify` or `1`. Used only for the handover below. |
 | `OVH_RUN_DEADLINE` | Seconds a run may take, from 1 to 270. Default 240. No write starts after it, and each OVH call's timeout is capped by the time left. |
-| `OVH_POLL_INTERVAL` | Seconds between polls. Default 5. 0 is for tests only. |
+| `OVH_POLL_INTERVAL` | Seconds between polls, from 0 to 999. Default 5. 0 is for tests only. |
 | `OVH_API_BASE` | Default `https://api.us.ovhcloud.com/1.0`. |
 
 The port is fixed at 22. Start runs only through systemd (`systemctl start dynamic-ip-firewall@ovh1.service`), never by running the script as root, so the state directory and the lock stay owned by `gcpfw`. Two instances on the same `OVH_IP` share one lock and run one after the other.
@@ -282,7 +282,7 @@ gcloud config configurations list
 |---|---|---|
 | `PROVIDER` | `gcp` | `gcp` or `ovh`. |
 | `HEALTHCHECK_URL` | unset | An `https://` ping URL. With it unset nothing is pinged. See [Failure signal](#failure-signal). |
-| `STATE_DIRECTORY` | the script's own directory | Where the cached-IP file is written. systemd sets this automatically. |
+| `STATE_DIRECTORY` | the script's own directory | Where the GCP cached-IP file and the OVH lock file are written. systemd sets this automatically. |
 | `IP_RESOLVERS` | `https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com` | Space-separated URLs that each return a bare IPv4 address, tried in order. |
 
 The cache file is named per configuration — `publicip-<CLOUDSDK_ACTIVE_CONFIG_NAME>.txt` —

@@ -89,11 +89,14 @@ is_public_ipv4() {
 # OVH mode: ask the resolvers in order and print the first public IPv4 that two
 # different URLs return. Stops asking once two agree.
 resolve_quorum_ip() {
-  local url ip seen=" " answers="" n
+  local url ip seen=" " answers="" n left
   for url in $IP_RESOLVERS; do
     [[ $seen == *" $url "* ]] && continue
     seen+="$url "
-    ip=$(curl -4 -fsS --proto =https --max-time 10 "$url" 2>/dev/null | tr -d '[:space:]') || {
+    need_time "resolver $url"
+    left=$(time_left)  # at least 1 after need_time
+    (( left < 10 )) || left=10
+    ip=$(curl -4 -fsS --proto =https --connect-timeout "$left" --max-time "$left" "$url" 2>/dev/null | tr -d '[:space:]') || {
       log "resolver $url failed; trying next"
       continue
     }
@@ -158,7 +161,7 @@ validate_ovh_env() {
   # At most 270, so TimeoutStartSec=5min leaves room for one capped call and --notify.
   [[ ${OVH_RUN_DEADLINE:-240} =~ ^[1-9][0-9]{0,2}$ ]] || die "OVH_RUN_DEADLINE must be a whole number of seconds from 1 to 270"
   (( OVH_RUN_DEADLINE <= 270 )) || die "OVH_RUN_DEADLINE must be a whole number of seconds from 1 to 270"
-  [[ ${OVH_POLL_INTERVAL:-5} =~ ^(0|[1-9][0-9]*)$ ]] || die "OVH_POLL_INTERVAL must be a whole number of seconds"
+  [[ ${OVH_POLL_INTERVAL:-5} =~ ^(0|[1-9][0-9]{0,2})$ ]] || die "OVH_POLL_INTERVAL must be a whole number of seconds from 0 to 999"
   command -v jq >/dev/null || die "jq is required in OVH mode"
   command -v flock >/dev/null || die "flock is required in OVH mode"
 }

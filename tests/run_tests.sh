@@ -196,6 +196,7 @@ bad_ovh OVH_RUN_DEADLINE=0x10
 bad_ovh OVH_RUN_DEADLINE=271
 bad_ovh OVH_RUN_DEADLINE=99999999999999999999
 bad_ovh OVH_POLL_INTERVAL='a[0]'
+bad_ovh OVH_POLL_INTERVAL=99999999999999999999
 
 reset_fake
 out=$(run_ovh_env OVH_SEQUENCES=" 1  5 "); is "extra spaces accepted" "$?" "0"; has "read as 1" "$(cat "$FAKE_DIR/ovh_calls")" "GET rule/1"; has "read as 5" "$(cat "$FAKE_DIR/ovh_calls")" "GET rule/5"
@@ -364,6 +365,26 @@ reset_fake; seed_rule 1 198.51.100.22/32
 out=$(run_ovh_env FAKE_ERR="DELETE rule/1 404"); is "DELETE answering 404 counts as done" "$?" "0"
 has "DELETE answering 404 was sent" "$(writes)" "DELETE rule/1"
 
+# A failed write stops the run: the log names the reason and nothing is written after it.
+for code in 500 400; do
+  reset_fake; seed_rule 1 198.51.100.22/32
+  out=$(run_ovh_env FAKE_ERR="DELETE rule/1 $code"); is "DELETE answering $code exits 1" "$?" "1"
+  has "DELETE answering $code logged" "$out" "DELETE rule/1 answered HTTP $code"
+  is "DELETE answering $code is the last write" "$(writes)" $'POST rule seq=5\nDELETE rule/1'
+done
+reset_fake
+out=$(run_ovh_env FAKE_ERR="POST rule 500"); is "POST answering 500 exits 1" "$?" "1"
+has "POST answering 500 logged" "$out" "POST rule answered HTTP 500"
+is "POST answering 500 is the only write" "$(writes)" "POST rule seq=1"
+reset_fake
+out=$(run_ovh_env FAKE_ERR="POST rule 000:curl7"); is "POST failing in curl exits 1" "$?" "1"
+has "POST failing in curl logged" "$out" "failed (curl exit 7)"
+is "POST failing in curl is the only write" "$(writes)" "POST rule seq=1"
+
+reset_fake
+out=$(run_ovh_env OVH_API_BASE=https://api.us.ovhcloud.com/1.0/); is "OVH_API_BASE with a trailing slash exits 0" "$?" "0"
+has "OVH_API_BASE with a trailing slash still creates" "$(ovh_calls)" "POST rule seq=1"
+
 reset_fake; seed_rule 1 198.51.100.22/32
 out=$(run_ovh_env FAKE_WRITE_CODE=204); is "POST and DELETE answering 204 exit 0" "$?" "0"
 is "answering 204: creates in 5, then deletes 1" "$(writes)" $'POST rule seq=5\nDELETE rule/1'
@@ -512,7 +533,8 @@ is "deadline: rule 1 still present" "$(rule_is 1)" "ok 198.51.100.22/32"
 # The lock is waited for, then a slow resolver alone uses up the whole deadline.
 reset_fake; seed_rule 1 198.51.100.22/32; hold_lock 1
 out=$(run_ovh_env OVH_RUN_DEADLINE=2 FAKE_SLEEP="resolver-1.test/ 2"); is "no time left after the lock exits 1" "$?" "1"
-has "no time left after the lock is logged" "$out" "deadline passed before /auth/time"
+has "no time left after the lock is logged" "$out" "deadline passed before resolver"
+hasnt "no time left after the lock: later resolvers not asked" "$(cat "$CURL_LOG")" "resolver-2.test"
 hasnt "no time left after the lock: no OVH call" "$(cat "$CURL_LOG")" "ovhcloud"
 is "no time left after the lock writes nothing" "$(writes)" ""
 wait "$LOCK_HOLDER_PID" 2>/dev/null
@@ -521,6 +543,10 @@ reset_fake; seed_rule 1 198.51.100.22/32
 out=$(run_ovh_env OVH_RUN_DEADLINE=2 FAKE_SLEEP="firewall/198.51.100.10 2"); is "no time left before POST exits 1" "$?" "1"
 has "no time left before POST is logged" "$out" "deadline passed before POST"
 is "no time left before POST writes nothing" "$(writes)" ""
+
+reset_fake; out=$(run_ovh_env OVH_RUN_DEADLINE=3)
+if grep resolver-1 "$CURL_LOG" | grep -Eq -- ' --connect-timeout [1-3] .*--max-time [1-3] '; then ok "resolver timeouts capped by the time left"
+else bad "resolver timeouts capped by the time left" "both at most 3" "$(grep resolver-1 "$CURL_LOG")"; fi
 
 reset_fake; out=$(run_ovh_env)
 has "OVH call timeouts with time to spare" "$(grep auth/time "$CURL_LOG")" " --connect-timeout 10 --max-time 20 "
