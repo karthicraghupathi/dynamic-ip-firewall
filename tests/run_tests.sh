@@ -14,7 +14,8 @@ set -uo pipefail
 REPO_ROOT=$(cd "$(dirname "$0")/.." && pwd)
 UPDATER="${REPO_ROOT}/updater.sh"
 WORK=$(mktemp -d)
-trap 'rm -rf "$WORK"' EXIT
+LOCK_HOLDER_PID=""
+trap '[[ -z $LOCK_HOLDER_PID ]] || kill "$LOCK_HOLDER_PID" 2>/dev/null; rm -rf "$WORK"' EXIT
 
 # Read before any PATH change, so the curl stub can reach the real one.
 REAL_CURL=$(command -v curl)
@@ -192,7 +193,7 @@ bad_ovh OVH_RUN_DEADLINE=0x10
 bad_ovh OVH_POLL_INTERVAL='a[0]'
 
 reset_fake
-out=$(run_ovh_env OVH_SEQUENCES=" 1  5 "); is "extra spaces accepted" "$?" "0"; has "read as 1 and 5" "$out" "ovh: sequences 1 5"
+out=$(run_ovh_env OVH_SEQUENCES=" 1  5 "); is "extra spaces accepted" "$?" "0"; has "read as 1" "$(cat "$FAKE_DIR/ovh_calls")" "GET rule/1"; has "read as 5" "$(cat "$FAKE_DIR/ovh_calls")" "GET rule/5"
 out=$(run_ovh_env OVH_SEQUENCES="0 18");   is "0 and 18 accepted" "$?" "0"
 out=$(run_ovh_env OVH_ADOPT_OPEN=);        is "empty OVH_ADOPT_OPEN is unset" "$?" "0"
 out=$(run_ovh_env OVH_ADOPT_OPEN=verify);  is "verify accepted" "$?" "0"
@@ -265,7 +266,7 @@ is "GET signature" "$(OVH_APPLICATION_SECRET=AS-test OVH_CONSUMER_KEY=CK-test "$
 is "POST signature" "$(OVH_APPLICATION_SECRET=AS-test OVH_CONSUMER_KEY=CK-test "$UPDATER" --ovh-sign POST "$B/rule" \
    '{"action":"permit","destinationPort":22,"protocol":"tcp","sequence":5,"source":"203.0.113.7/32"}' 1766160000)" \
    '$1$f5ce2c155f6b07f0151c06d2e09f45c296dd3268'
-reset_fake; out=$(run_ovh_env); is "signed GET accepted by the fake" "$?" "0"; has "read firewall" "$out" "firewall enabled=true state=ok"
+reset_fake; out=$(run_ovh_env); is "signed GET accepted by the fake" "$?" "0"; has "read firewall" "$(cat "$FAKE_DIR/ovh_calls")" "GET firewall"
 ARGV=$(grep -v '^STDIN:' "$CURL_LOG")
 hasnt "application key off argv" "$ARGV" "AK-test"; hasnt "consumer key off argv" "$ARGV" "CK-test"
 hasnt "secret never sent" "$(cat "$CURL_LOG")" "AS-test"; hasnt "keys never logged" "$out" "CK-test"
@@ -370,6 +371,115 @@ reset_fake; seed_rule 1 203.0.113.7/32; seed_rule 5 203.0.113.7/32 ok '.destinat
 refuses "current in 1, foreign in 5" "sequence 5 holds a rule this tool does not own"
 reset_fake; seed_rule 5 203.0.113.7/32; seed_rule 1 203.0.113.7/32 ok '.destinationPort="eq 80"'
 refuses "current in 5, foreign in 1" "sequence 1 holds a rule this tool does not own"
+
+echo "=== OVH interrupted runs, handover and lock ==="
+
+reset_fake; seed_rule 1 198.51.100.22/32; printf 'garbage' >> "$FAKE_DIR/ovh/rule-1.json"
+refuses "rule body with trailing garbage" "rule 1 answer is not JSON"
+
+reset_fake; seed_rule 1 203.0.113.7/32; seed_rule 5 198.51.100.22/32
+out=$(run_ovh_env); is "current in 1, stale in 5 exits 0" "$?" "0"
+is "current in 1, stale in 5 deletes only 5" "$(writes)" "DELETE rule/5"
+
+reset_fake; seed_rule 5 203.0.113.7/32 creationPending; seed_rule 1 198.51.100.22/32
+out=$(run_ovh_env); is "pending current in 5 exits 0" "$?" "0"
+is "pending current in 5: deletes 1 only" "$(writes)" "DELETE rule/1"
+is "pending current in 5 is polled to ok" "$(rule_is 5)" "ok 203.0.113.7/32"
+
+reset_fake; seed_rule 1 198.51.100.22/32; seed_rule 5 198.51.100.23/32
+out=$(run_ovh_env); is "both stale exits 0" "$?" "0"
+is "both stale: replaces 1, then deletes 5" "$(writes)" $'DELETE rule/1\nPOST rule seq=1\nDELETE rule/5'
+is "both stale: rule 1 is the live permit" "$(rule_is 1)" "ok 203.0.113.7/32"
+
+reset_fake; seed_rule 1 198.51.100.22/32 creationPending
+out=$(run_ovh_env FAKE_CREATE_POLLS=3); is "pending stale in 1 exits 0" "$?" "0"
+is "pending stale in 1: creates in 5, then deletes 1" "$(writes)" $'POST rule seq=5\nDELETE rule/1'
+has "pending stale in 1 is read again before its delete" "$(ovh_calls | grep -E '^POST|rule/1')" $'POST rule seq=5\nGET rule/1'
+hasnt "pending stale in 1: no delete refused" "$(ovh_calls)" "400"
+
+reset_fake; seed_rule 1 198.51.100.22/32 removalPending; seed_rule 5 198.51.100.23/32
+out=$(run_ovh_env FAKE_DELETE_POLLS=3); is "removing in 1, stale in 5 exits 0" "$?" "0"
+is "removing in 1: waits, creates in 1, deletes 5" "$(writes)" $'POST rule seq=1\nDELETE rule/5'
+is "removing in 1 was polled until gone" "$(ovh_calls | sed -n '1,/^POST/p' | grep -c '^GET rule/1$')" "4"
+
+reset_fake; seed_rule 1 198.51.100.22/32 removalPending
+out=$(run_ovh_env); is "removing in 1, absent 5 exits 0" "$?" "0"
+is "removing in 1, absent 5: creates in 5" "$(writes)" "POST rule seq=5"
+is "removing in 1, absent 5: no wait on 1" "$(ovh_calls | grep -c '^GET rule/1$')" "1"
+
+reset_fake; seed_rule 1 203.0.113.7/32; seed_rule 5 203.0.113.7/32
+out=$(run_ovh_env); is "two current exits 0" "$?" "0"
+is "two current: deletes 5" "$(writes)" "DELETE rule/5"
+is "two current: keeps 1" "$(rule_is 1)" "ok 203.0.113.7/32"
+
+HANDOVER="handover pending: permit for 203.0.113.7/32 is live, open rule kept"
+reset_fake; seed_rule 1 any
+out=$(run_ovh_env OVH_ADOPT_OPEN=verify); is "open with verify exits 0" "$?" "0"
+is "open with verify: creates in 5" "$(writes)" "POST rule seq=5"
+is "open with verify: keeps 1" "$(rule_is 1)" "ok any"
+has "open with verify logs the handover" "$out" "$HANDOVER"
+: > "$FAKE_DIR/ovh_calls"
+out=$(run_ovh_env OVH_ADOPT_OPEN=verify); is "open with verify again exits 0" "$?" "0"
+is "open with verify again writes nothing" "$(writes)" ""
+has "open with verify again logs the handover" "$out" "$HANDOVER"
+
+reset_fake; seed_rule 1 any; seed_rule 5 203.0.113.7/32
+out=$(run_ovh_env OVH_ADOPT_OPEN=1); is "open with 1, permit in 5 exits 0" "$?" "0"
+is "open with 1, permit in 5: deletes 1" "$(writes)" "DELETE rule/1"
+
+reset_fake; seed_rule 1 any
+out=$(run_ovh_env OVH_ADOPT_OPEN=1); is "open with 1, absent 5 exits 0" "$?" "0"
+is "open with 1, absent 5: creates in 5, then deletes 1" "$(writes)" $'POST rule seq=5\nDELETE rule/1'
+is "open with 1, absent 5: rule 5 is the live permit" "$(rule_is 5)" "ok 203.0.113.7/32"
+
+for adopt in verify 1; do
+  reset_fake; seed_rule 1 any; seed_rule 5 any
+  refuses "both open with $adopt" "no free or stale sequence" OVH_ADOPT_OPEN=$adopt
+done
+
+reset_fake; seed_rule 1 any; seed_rule 5 198.51.100.22/32
+out=$(run_ovh_env OVH_ADOPT_OPEN=verify); is "open in 1, stale in 5 exits 0" "$?" "0"
+is "open in 1, stale in 5: replaces 5" "$(writes)" $'DELETE rule/5\nPOST rule seq=5'
+is "open in 1, stale in 5: keeps 1" "$(rule_is 1)" "ok any"
+
+reset_fake; seed_rule 1 any; seed_rule 5 198.51.100.22/32 removalPending
+out=$(run_ovh_env OVH_ADOPT_OPEN=1); is "open in 1, removing 5 exits 0" "$?" "0"
+is "open in 1, removing 5: creates in 5, then deletes 1" "$(writes)" $'POST rule seq=5\nDELETE rule/1'
+
+reset_fake
+out=$(run_ovh_env OVH_SEQUENCES="5 1"); is "order 5 1 exits 0" "$?" "0"
+is "order 5 1: first POST is in 5" "$(writes | head -1)" "POST rule seq=5"
+
+# hold_lock N: a second process holds the OVH lock for N seconds.
+hold_lock() {
+  local lock=$WORK/ovhstate/ovh-198.51.100.10.lock
+  rm -f "$WORK/ready"
+  ( exec 9>"$lock"; flock 9; : > "$WORK/ready"; exec sleep "$1" ) &
+  LOCK_HOLDER_PID=$!
+  for _ in $(seq 50); do [[ -e $WORK/ready ]] && break; sleep 0.1; done
+}
+
+reset_fake; hold_lock 5
+out=$(run_ovh_env OVH_RUN_DEADLINE=2); is "held lock past the deadline exits 1" "$?" "1"
+has "held lock is named" "$out" "ovh-198.51.100.10.lock"
+is "held lock: no resolver or OVH call" "$(cat "$CURL_LOG")" ""
+kill "$LOCK_HOLDER_PID" 2>/dev/null; wait "$LOCK_HOLDER_PID" 2>/dev/null
+
+reset_fake; hold_lock 3
+t0=$SECONDS
+out=$(run_ovh_env OVH_RUN_DEADLINE=10); is "held lock is waited for" "$?" "0"
+elapsed=$((SECONDS - t0))
+if (( elapsed >= 2 )); then ok "lock wait took at least 2 s"; else bad "lock wait took at least 2 s" ">= 2" "$elapsed"; fi
+wait "$LOCK_HOLDER_PID" 2>/dev/null
+
+reset_fake; seed_rule 1 198.51.100.22/32
+t0=$SECONDS
+out=$(run_ovh_env FAKE_CREATE_POLLS=never OVH_POLL_INTERVAL=10 OVH_RUN_DEADLINE=2); is "deadline exits 1" "$?" "1"
+elapsed=$((SECONDS - t0))
+if (( elapsed <= 5 )); then ok "deadline stops within 5 s"; else bad "deadline stops within 5 s" "<= 5" "$elapsed"; fi
+has "deadline logged" "$out" "deadline passed"
+hasnt "deadline deletes nothing" "$(writes)" "DELETE"
+is "deadline: rule 1 still present" "$(rule_is 1)" "ok 198.51.100.22/32"
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"

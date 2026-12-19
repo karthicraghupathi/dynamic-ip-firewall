@@ -3,9 +3,8 @@
 # dynamic-ip-firewall: update GCP firewall rules to allow this host's current public IP.
 #
 # PROVIDER selects the mode: gcp (default) or ovh. `--notify` pings
-# HEALTHCHECK_URL and exits 0 (used by ExecStopPost=). OVH mode is a scaffold
-# here: it keeps one live permit for this host's IP in two owned rule
-# sequences. Interrupted runs, handover and the lock come next.
+# HEALTHCHECK_URL and exits 0 (used by ExecStopPost=). OVH mode keeps one live
+# permit for this host's IP in two owned rule sequences, under a lock per OVH_IP.
 #
 # Required environment (gcp):
 #   CLOUDSDK_ACTIVE_CONFIG_NAME  gcloud configuration to use (selects account + project).
@@ -221,18 +220,19 @@ time_left() {
 # ours-current ours-stale open foreign) and STATE_<SEQ>. Prints nothing. Call it
 # directly, never inside $( ). Dies on any answer it cannot read.
 classify_slot() {
-  local seq=$1 class state="" shape src ip
+  local seq=$1 class state="" shape src ip out
   ovh_call GET "$OVH_FW/rule/$seq" || die "ovh: rule $seq read failed"
   case $OVH_STATUS in
     404) class=absent ;;
     200)
       # One rule this tool owns: a tcp permit to port 22 from one source,
       # nothing else set. A null fragments counts as false.
-      IFS=$'\t' read -r state shape src < <(jq -r 'if type == "object" then [.state,
+      out=$(jq -r 'if type == "object" then [.state,
           (.action == "permit" and .protocol == "tcp" and .destinationPort == "eq 22"
            and .sourcePort == null and .tcpOption == null and (.fragments // false) == false),
           .source] | map(if . == null then "" else tostring end) | @tsv else error end' <<<"$OVH_BODY" 2>/dev/null) ||
         die "ovh: rule $seq answer is not JSON"
+      IFS=$'\t' read -r state shape src <<<"$out"
       case $state in ok|creationPending|removalPending) ;; *) die "ovh: rule $seq has an unknown state" ;; esac
       ip=${src%/32}
       if [[ $state == removalPending ]]; then class=removing
@@ -276,7 +276,10 @@ create_permit() {
 
 # delete_slot SEQ: delete rule SEQ and wait until it is gone. A 404 is done.
 delete_slot() {
-  local seq=$1
+  local seq=$1 st=STATE_$1
+  # OVH refuses to delete a rule that is still being created.
+  [[ ${!st} != creationPending ]] || wait_rule "$seq" ok ||
+    die "ovh: deadline passed waiting for rule $seq to become ok"
   ovh_call DELETE "$OVH_FW/rule/$seq" || die "ovh: deleting rule $seq failed"
   case $OVH_STATUS in
     404) ;;
@@ -299,25 +302,14 @@ run_ovh() {
   fw=$(jq -r 'if type == "object" then "\(.enabled) \(.state)" else error end' <<<"$OVH_BODY" 2>/dev/null) ||
     die "ovh: firewall answer is not JSON"
   [[ $fw == "true ok" ]] || die "ovh: firewall is not enabled with state ok; touching nothing"
-  # scaffold: Task 7 removes these two log lines.
-  log "firewall enabled=true state=ok"
-  log "ovh: sequences $OVH_SEQ_A $OVH_SEQ_B"
 
   # Step 2: classify both slots before any write.
   classify_slot "$OVH_SEQ_A"
   classify_slot "$OVH_SEQ_B"
   for s in "$OVH_SEQ_A" "$OVH_SEQ_B"; do
-    c=CLASS_$s st=STATE_$s
+    c=CLASS_$s
     [[ ${!c} != foreign ]] || die "ovh: sequence $s holds a rule this tool does not own; touching nothing"
-    # shortcut: removing, open, a second current rule and a pending stale rule
-    # are Task 7. Until then they refuse the run rather than guess.
-    if [[ ${!c} == removing || ${!c} == open || ( ${!c} == ours-stale && ${!st} != ok ) ]]; then
-      die "ovh: sequence $s is ${!c} (${!st}), not handled yet; touching nothing"
-    fi
-    if [[ ${!c} == ours-current ]]; then
-      [[ -z $current ]] || die "ovh: both sequences permit $PUBLIC_IP, not handled yet; touching nothing"
-      current=$s
-    fi
+    [[ -n $current || ${!c} != ours-current ]] || current=$s
   done
 
   # Step 3: a current permit still being created must go live first.
@@ -325,8 +317,9 @@ run_ovh() {
     st=STATE_$current
     [[ ${!st} == ok ]] || wait_rule "$current" ok || die "ovh: deadline passed waiting for rule $current to become ok"
   else
-    # Step 4: first absent slot, else first stale slot, in OVH_SEQUENCES order.
-    for c in absent ours-stale; do
+    # Step 4: first absent slot, else first removing slot, else first stale
+    # slot, in OVH_SEQUENCES order. Never an open slot.
+    for c in absent removing ours-stale; do
       for s in "$OVH_SEQ_A" "$OVH_SEQ_B"; do
         st=CLASS_$s
         [[ -z $target && ${!st} == "$c" ]] && target=$s
@@ -334,21 +327,39 @@ run_ovh() {
     done
     [[ -n $target ]] || die "ovh: no free or stale sequence for the permit; deleting nothing"
     st=CLASS_$target
-    [[ ${!st} == absent ]] || delete_slot "$target"
+    case ${!st} in
+      removing) wait_rule "$target" absent || die "ovh: deadline passed waiting for rule $target to go" ;;
+      ours-stale) delete_slot "$target" ;;
+    esac
     create_permit "$target" "$PUBLIC_IP"
     current=$target changed=1
   fi
 
-  # Step 5: with a live permit, remove a stale rule in the other slot.
+  # Step 5: with a live permit, handle the other slot. An open rule goes only
+  # with OVH_ADOPT_OPEN=1.
   other=$OVH_SEQ_A
   [[ $current != "$OVH_SEQ_A" ]] || other=$OVH_SEQ_B
   c=CLASS_$other
-  if [[ ${!c} == ours-stale ]]; then
-    delete_slot "$other"
-    changed=1
-  fi
+  case ${!c} in
+    ours-stale|ours-current) delete_slot "$other"; changed=1 ;;
+    open)
+      if [[ ${OVH_ADOPT_OPEN:-} == 1 ]]; then delete_slot "$other"; changed=1
+      else log "handover pending: permit for $PUBLIC_IP/32 is live, open rule kept"; fi ;;
+  esac
 
   (( changed )) || log "unchanged, nothing to do"
+}
+
+# Take the lock for OVH_IP on fd 9, held until exit. It serializes two
+# instances that point at the same firewall.
+with_lock() {
+  local dir lock left
+  dir="${STATE_DIRECTORY:-$(cd "$(dirname "$0")" && pwd)}"
+  lock="$dir/ovh-$OVH_IP.lock"
+  left=$(time_left)
+  (( left > 0 )) || die "ovh: deadline passed before taking the lock $lock"
+  exec 9>"$lock" || die "ovh: cannot open the lock $lock"
+  flock -w "$left" 9 || die "ovh: lock $lock still held at the deadline"
 }
 
 run_gcp() {
@@ -424,6 +435,6 @@ fi
 PROVIDER="${PROVIDER:-gcp}"
 case $PROVIDER in
   gcp) run_gcp ;;
-  ovh) validate_ovh_env; run_ovh ;;
+  ovh) validate_ovh_env; with_lock; run_ovh ;;
   *) die "PROVIDER must be gcp or ovh, got: $PROVIDER" ;;
 esac

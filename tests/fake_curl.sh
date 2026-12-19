@@ -41,7 +41,8 @@ fi
 # Signed requests are re-signed here from the headers, URL and body received,
 # with the same formula as updater.sh. Signed calls on the firewall are logged
 # to $FAKE_DIR/ovh_calls as "METHOD name", with " seq=<n>" for a POST.
-# FAKE_ERR="METHOD name CODE[:html|:curl7]" forces the answer to that call.
+# FAKE_ERR="METHOD name CODE[:html|:curl7]" forces the answer to every call
+# with that method and name, for the whole run.
 ovh_reply() { printf '%s' "$2"; printf '%s' "$1"; }
 
 ovh_sha1() { if command -v sha1sum >/dev/null; then sha1sum; else shasum -a 1; fi; }
