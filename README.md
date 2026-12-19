@@ -50,7 +50,7 @@ OVH mode has no cache. It reads the firewall on every run, so a permit that goes
 4. Classify both slots      the two sequences in OVH_SEQUENCES: absent, removing, ours-current,
                             ours-stale, open or foreign
 5. Make the permit live     create it in a free or stale slot and poll until it is ok
-6. Clean up the other slot  only now delete a stale or duplicate rule
+6. Clean up the other slot  delete a stale or duplicate rule once the permit is ok
 ```
 
 OVH rules cannot be edited, so a change is a create plus a delete. When a slot is free (absent or being removed), the new permit goes live before the old rule is deleted. When no slot is free, the stale permit is deleted first and the new one is created in its place. That happens when both slots hold stale permits, or one holds an open rule and the other a stale permit. It costs no access, because a stale permit does not admit your new IP. A rule in either owned sequence that this tool did not make (another port, a deny, a `sourcePort`, a `tcpOption`) is *foreign*. The run refuses and exits non-zero without touching anything. The same happens when the firewall is off or not `ok`, when OVH answers anything unexpected (including 429), or when no two resolvers agree.

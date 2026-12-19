@@ -14,7 +14,7 @@
 #   FIREWALL_RULES               space-separated list of firewall rule names.
 #
 # Optional environment:
-#   STATE_DIRECTORY  directory for the last-applied-IP cache. systemd sets this
+#   STATE_DIRECTORY  directory for the GCP last-applied-IP cache and the OVH lock. systemd sets this
 #                    automatically via StateDirectory=. Defaults to the script's
 #                    own directory, matching the previous behavior.
 #   IP_RESOLVERS     space-separated URLs that each return a bare IPv4 address.

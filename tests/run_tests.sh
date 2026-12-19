@@ -509,9 +509,9 @@ has "deadline logged" "$out" "deadline passed"
 hasnt "deadline deletes nothing" "$(writes)" "DELETE"
 is "deadline: rule 1 still present" "$(rule_is 1)" "ok 198.51.100.22/32"
 
-# The lock is waited for, then a slow resolver uses up the rest of the time.
+# The lock is waited for, then a slow resolver alone uses up the whole deadline.
 reset_fake; seed_rule 1 198.51.100.22/32; hold_lock 1
-out=$(run_ovh_env OVH_RUN_DEADLINE=2 FAKE_SLEEP="resolver-1.test/ 1"); is "no time left after the lock exits 1" "$?" "1"
+out=$(run_ovh_env OVH_RUN_DEADLINE=2 FAKE_SLEEP="resolver-1.test/ 2"); is "no time left after the lock exits 1" "$?" "1"
 has "no time left after the lock is logged" "$out" "deadline passed before /auth/time"
 hasnt "no time left after the lock: no OVH call" "$(cat "$CURL_LOG")" "ovhcloud"
 is "no time left after the lock writes nothing" "$(writes)" ""
