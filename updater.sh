@@ -4,7 +4,8 @@
 #
 # PROVIDER selects the mode: gcp (default) or ovh. `--notify` pings
 # HEALTHCHECK_URL and exits 0 (used by ExecStopPost=). OVH mode is a scaffold
-# here: it validates its environment and logs the parsed sequences.
+# here: it keeps one live permit for this host's IP in two owned rule
+# sequences. Interrupted runs, handover and the lock come next.
 #
 # Required environment (gcp):
 #   CLOUDSDK_ACTIVE_CONFIG_NAME  gcloud configuration to use (selects account + project).
@@ -132,17 +133,17 @@ notify() {
 # OVH mode: check every variable before any API call. Messages name the
 # variable and never print its value (the credentials and the ping URL are secrets).
 validate_ovh_env() {
-  local v seq=() s
+  local v seqs=() s
   is_ipv4 "${OVH_IP:-}" || die "OVH_IP must be an IPv4 address"
-  read -r -a seq <<<"${OVH_SEQUENCES:-}"
-  (( ${#seq[@]} == 2 )) || die "OVH_SEQUENCES must hold exactly two integers from 0 to 18"
-  for s in "${seq[@]}"; do
+  read -r -a seqs <<<"${OVH_SEQUENCES:-}"
+  (( ${#seqs[@]} == 2 )) || die "OVH_SEQUENCES must hold exactly two integers from 0 to 18"
+  for s in "${seqs[@]}"; do
     [[ $s =~ ^(0|[1-9][0-9]?)$ ]] || die "OVH_SEQUENCES must hold integers from 0 to 18, no leading zeros"
     (( s <= 18 )) || die "OVH_SEQUENCES must hold integers from 0 to 18"
   done
-  [[ ${seq[0]} != "${seq[1]}" ]] || die "OVH_SEQUENCES must hold two different integers"
-  OVH_SEQ_A=${seq[0]}
-  OVH_SEQ_B=${seq[1]}
+  [[ ${seqs[0]} != "${seqs[1]}" ]] || die "OVH_SEQUENCES must hold two different integers"
+  OVH_SEQ_A=${seqs[0]}
+  OVH_SEQ_B=${seqs[1]}
   case ${OVH_ADOPT_OPEN:-} in
     ""|verify|1) ;;
     *) die "OVH_ADOPT_OPEN must be unset, verify or 1" ;;
@@ -153,12 +154,17 @@ validate_ovh_env() {
   done
   [[ ${HEALTHCHECK_URL:-} =~ ^https://[^[:space:]\"\\]+$ ]] ||
     die "HEALTHCHECK_URL must be set to an https:// URL with no quote, backslash or whitespace"
+  # Checked as digits because bash arithmetic would run code in any other value.
+  [[ ${OVH_RUN_DEADLINE:-240} =~ ^[1-9][0-9]*$ ]] || die "OVH_RUN_DEADLINE must be a whole number of seconds"
+  [[ ${OVH_POLL_INTERVAL:-5} =~ ^(0|[1-9][0-9]*)$ ]] || die "OVH_POLL_INTERVAL must be a whole number of seconds"
   command -v jq >/dev/null || die "jq is required in OVH mode"
   command -v flock >/dev/null || die "flock is required in OVH mode"
 }
 
 OVH_API_BASE="${OVH_API_BASE:-https://api.us.ovhcloud.com/1.0}"
 OVH_OFFSET=0  # seconds to add to the local clock to match OVH's
+OVH_RUN_DEADLINE="${OVH_RUN_DEADLINE:-240}"
+OVH_POLL_INTERVAL="${OVH_POLL_INTERVAL:-5}"
 
 # Print the OVH signature: "$1$" + sha1 of AS+CK+METHOD+URL+BODY+TIMESTAMP, joined by "+".
 ovh_sign() {
@@ -187,6 +193,7 @@ ovh_time_offset() {
 # returns 1 if curl itself fails. Call it directly, never inside $( ), or the
 # globals are lost. The keys go to curl on stdin, never argv. OVH_BODY is never logged.
 ovh_call() {
+  OVH_STATUS="" OVH_BODY=""
   local method=$1 url="$OVH_API_BASE$2" body=${3:-} ts sig out rc=0 data=()
   ts=$(( $(date +%s) + OVH_OFFSET ))
   sig=$(ovh_sign "$method" "$url" "$body" "$ts")
@@ -203,18 +210,145 @@ ovh_call() {
   OVH_BODY=${out%???}
 }
 
+# Seconds left before OVH_RUN_DEADLINE, counted from script start.
+time_left() {
+  local left=$(( OVH_RUN_DEADLINE - SECONDS ))
+  (( left > 0 )) || left=0
+  printf '%s\n' "$left"
+}
+
+# classify_slot SEQ: read rule SEQ and set CLASS_<SEQ> (absent removing
+# ours-current ours-stale open foreign) and STATE_<SEQ>. Prints nothing. Call it
+# directly, never inside $( ). Dies on any answer it cannot read.
+classify_slot() {
+  local seq=$1 class state="" shape src ip
+  ovh_call GET "$OVH_FW/rule/$seq" || die "ovh: rule $seq read failed"
+  case $OVH_STATUS in
+    404) class=absent ;;
+    200)
+      # One rule this tool owns: a tcp permit to port 22 from one source,
+      # nothing else set. A null fragments counts as false.
+      IFS=$'\t' read -r state shape src < <(jq -r 'if type == "object" then [.state,
+          (.action == "permit" and .protocol == "tcp" and .destinationPort == "eq 22"
+           and .sourcePort == null and .tcpOption == null and (.fragments // false) == false),
+          .source] | map(if . == null then "" else tostring end) | @tsv else error end' <<<"$OVH_BODY" 2>/dev/null) ||
+        die "ovh: rule $seq answer is not JSON"
+      case $state in ok|creationPending|removalPending) ;; *) die "ovh: rule $seq has an unknown state" ;; esac
+      ip=${src%/32}
+      if [[ $state == removalPending ]]; then class=removing
+      elif [[ $shape != true ]]; then class=foreign
+      elif [[ $ip == "$PUBLIC_IP" ]]; then class=ours-current
+      elif [[ $src == any ]]; then
+        class=foreign
+        [[ -z ${OVH_ADOPT_OPEN:-} ]] || class=open
+      elif is_ipv4 "$ip"; then class=ours-stale
+      else class=foreign; fi ;;
+    *) die "ovh: GET rule/$seq answered HTTP $OVH_STATUS" ;;
+  esac
+  printf -v "CLASS_$seq" '%s' "$class"
+  printf -v "STATE_$seq" '%s' "$state"
+}
+
+# wait_rule SEQ ok|absent: poll rule SEQ until it reaches that state. Returns 1
+# at the deadline. While waiting for ok, a 404 means "not visible yet".
+wait_rule() {
+  local seq=$1 want=$2 class state left
+  while :; do
+    classify_slot "$seq"
+    class=CLASS_$seq state=STATE_$seq
+    if [[ $want == absent ]]; then [[ ${!class} == absent ]] && return 0
+    else [[ ${!state} == ok ]] && return 0; fi
+    left=$(time_left)
+    (( left > 0 )) || return 1
+    sleep "$(( OVH_POLL_INTERVAL < left ? OVH_POLL_INTERVAL : left ))"
+  done
+}
+
+# create_permit SEQ IP: create the permit in SEQ and wait until it is live.
+create_permit() {
+  local seq=$1 body
+  body=$(jq -cn --argjson seq "$seq" --arg src "$2/32" '{action:"permit",destinationPort:22,protocol:"tcp",sequence:$seq,source:$src}')
+  ovh_call POST "$OVH_FW/rule" "$body" || die "ovh: creating rule $seq failed"
+  [[ $OVH_STATUS == 200 ]] || die "ovh: POST rule answered HTTP $OVH_STATUS for sequence $seq"
+  wait_rule "$seq" ok || die "ovh: deadline passed waiting for rule $seq to become ok"
+  log "created permit for $2/32 in sequence $seq"
+}
+
+# delete_slot SEQ: delete rule SEQ and wait until it is gone. A 404 is done.
+delete_slot() {
+  local seq=$1
+  ovh_call DELETE "$OVH_FW/rule/$seq" || die "ovh: deleting rule $seq failed"
+  case $OVH_STATUS in
+    404) ;;
+    200) wait_rule "$seq" absent || die "ovh: deadline passed waiting for rule $seq to go" ;;
+    *) die "ovh: DELETE rule/$seq answered HTTP $OVH_STATUS" ;;
+  esac
+  log "deleted rule $seq"
+}
+
 run_ovh() {
-  local PUBLIC_IP
+  local PUBLIC_IP fw s c st current="" target="" other changed=0
+  OVH_FW="/ip/${OVH_IP}%2F32/firewall/$OVH_IP"
   PUBLIC_IP=$(resolve_quorum_ip) || die "no two resolvers agree on a public IPv4 address (asked: $IP_RESOLVERS)"
   log "public IP is $PUBLIC_IP"
   ovh_time_offset
-  ovh_call GET "/ip/${OVH_IP}%2F32/firewall/$OVH_IP" || die "ovh: firewall read failed"
+
+  # Step 1: the firewall must be on and settled.
+  ovh_call GET "$OVH_FW" || die "ovh: firewall read failed"
   [[ $OVH_STATUS == 200 ]] || die "ovh: firewall read answered HTTP $OVH_STATUS"
-  # scaffold: Task 7 replaces these two lines with the real run.
-  log "firewall $(jq -r '"enabled=\(.enabled) state=\(.state)"' <<<"$OVH_BODY")"
-  # scaffold: Task 7 replaces this line with the real run.
+  fw=$(jq -r 'if type == "object" then "\(.enabled) \(.state)" else error end' <<<"$OVH_BODY" 2>/dev/null) ||
+    die "ovh: firewall answer is not JSON"
+  [[ $fw == "true ok" ]] || die "ovh: firewall is not enabled with state ok; touching nothing"
+  # scaffold: Task 7 removes these two log lines.
+  log "firewall enabled=true state=ok"
   log "ovh: sequences $OVH_SEQ_A $OVH_SEQ_B"
-  exit 0
+
+  # Step 2: classify both slots before any write.
+  classify_slot "$OVH_SEQ_A"
+  classify_slot "$OVH_SEQ_B"
+  for s in "$OVH_SEQ_A" "$OVH_SEQ_B"; do
+    c=CLASS_$s st=STATE_$s
+    [[ ${!c} != foreign ]] || die "ovh: sequence $s holds a rule this tool does not own; touching nothing"
+    # shortcut: removing, open, a second current rule and a pending stale rule
+    # are Task 7. Until then they refuse the run rather than guess.
+    if [[ ${!c} == removing || ${!c} == open || ( ${!c} == ours-stale && ${!st} != ok ) ]]; then
+      die "ovh: sequence $s is ${!c} (${!st}), not handled yet; touching nothing"
+    fi
+    if [[ ${!c} == ours-current ]]; then
+      [[ -z $current ]] || die "ovh: both sequences permit $PUBLIC_IP, not handled yet; touching nothing"
+      current=$s
+    fi
+  done
+
+  # Step 3: a current permit still being created must go live first.
+  if [[ -n $current ]]; then
+    st=STATE_$current
+    [[ ${!st} == ok ]] || wait_rule "$current" ok || die "ovh: deadline passed waiting for rule $current to become ok"
+  else
+    # Step 4: first absent slot, else first stale slot, in OVH_SEQUENCES order.
+    for c in absent ours-stale; do
+      for s in "$OVH_SEQ_A" "$OVH_SEQ_B"; do
+        st=CLASS_$s
+        [[ -z $target && ${!st} == "$c" ]] && target=$s
+      done
+    done
+    [[ -n $target ]] || die "ovh: no free or stale sequence for the permit; deleting nothing"
+    st=CLASS_$target
+    [[ ${!st} == absent ]] || delete_slot "$target"
+    create_permit "$target" "$PUBLIC_IP"
+    current=$target changed=1
+  fi
+
+  # Step 5: with a live permit, remove a stale rule in the other slot.
+  other=$OVH_SEQ_A
+  [[ $current != "$OVH_SEQ_A" ]] || other=$OVH_SEQ_B
+  c=CLASS_$other
+  if [[ ${!c} == ours-stale ]]; then
+    delete_slot "$other"
+    changed=1
+  fi
+
+  (( changed )) || log "unchanged, nothing to do"
 }
 
 run_gcp() {

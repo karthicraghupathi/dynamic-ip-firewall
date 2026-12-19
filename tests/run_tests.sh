@@ -188,6 +188,8 @@ bad_ovh OVH_CONSUMER_KEY=$'CK\nX: y'
 bad_ovh HEALTHCHECK_URL=
 bad_ovh HEALTHCHECK_URL=http://hc.test/u
 bad_ovh HEALTHCHECK_URL='https://hc.test/u"x'
+bad_ovh OVH_RUN_DEADLINE=0x10
+bad_ovh OVH_POLL_INTERVAL='a[0]'
 
 reset_fake
 out=$(run_ovh_env OVH_SEQUENCES=" 1  5 "); is "extra spaces accepted" "$?" "0"; has "read as 1 and 5" "$out" "ovh: sequences 1 5"
@@ -275,6 +277,99 @@ reset_fake; out=$(run_ovh_env FAKE_AUTH_TIME=fail); is "/auth/time failure exits
 reset_fake
 out=$(PATH="$WORK/ovhbin:$PATH" CURL_LOG="$CURL_LOG" run_updater env FIREWALL_RULES=rule-a); is "GCP run with stub curl" "$?" "0"
 has "GCP resolver call carries -4" "$(cat "$CURL_LOG")" " -4 "
+
+echo "=== OVH run ==="
+
+# seed_rule SEQ SOURCE [STATE] [JQ-FILTER]: a rule of the shape this tool owns,
+# then the filter applied to it.
+seed_rule() {
+  jq -cn --argjson seq "$1" --arg src "$2" --arg st "${3:-ok}" \
+    '{sequence:$seq,action:"permit",protocol:"tcp",source:$src,destinationPort:"eq 22",sourcePort:null,tcpOption:null,fragments:false,state:$st}' |
+    jq -c "${4:-.}" > "$FAKE_DIR/ovh/rule-$1.json"
+}
+ovh_calls() { cat "$FAKE_DIR/ovh_calls" 2>/dev/null; }
+writes()    { ovh_calls | grep -E '^(POST|DELETE) '; }
+rule_is()   { jq -r '"\(.state) \(.source)"' "$FAKE_DIR/ovh/rule-$1.json" 2>/dev/null; }
+
+# refuses LABEL REASON [VAR=value...]: the run exits 1, logs REASON and writes nothing.
+refuses() {
+  local label=$1 reason=$2; shift 2
+  out=$(run_ovh_env "$@"); is "$label exits 1" "$?" "1"
+  has "$label logs why" "$out" "$reason"
+  is "$label writes nothing" "$(writes)" ""
+}
+
+reset_fake
+out=$(run_ovh_env); is "fresh run exits 0" "$?" "0"
+has "fresh run creates in 1" "$(ovh_calls)" "POST rule seq=1"
+is "fresh run: rule 1 is the live permit" "$(rule_is 1)" "ok 203.0.113.7/32"
+
+: > "$FAKE_DIR/ovh_calls"
+out=$(run_ovh_env); is "unchanged exits 0" "$?" "0"
+is "unchanged writes nothing" "$(writes)" ""; has "unchanged logged" "$out" "unchanged, nothing to do"
+
+rm "$FAKE_DIR/ovh/rule-1.json"; : > "$FAKE_DIR/ovh_calls"
+out=$(run_ovh_env); is "rule removed by hand exits 0" "$?" "0"
+has "rule removed by hand is re-created in 1" "$(ovh_calls)" "POST rule seq=1"
+
+reset_fake; seed_rule 1 198.51.100.22/32
+out=$(run_ovh_env); is "IP change exits 0" "$?" "0"
+is "IP change creates in 5 before deleting 1" "$(writes)" $'POST rule seq=5\nDELETE rule/1'
+is "IP change: rule 1 gone" "$(rule_is 1)" ""
+is "IP change: rule 5 is the live permit" "$(rule_is 5)" "ok 203.0.113.7/32"
+
+reset_fake; seed_rule 1 203.0.113.7
+out=$(run_ovh_env); is "source without /32 is current" "$?" "0"; is "source without /32 writes nothing" "$(writes)" ""
+
+reset_fake
+out=$(run_ovh_env FAKE_CREATE_POLLS=3); is "slow create exits 0" "$?" "0"
+reset_fake
+out=$(run_ovh_env FAKE_POST_404_POLLS=2); is "404 after POST is polled" "$?" "0"
+is "404 after POST: rule 1 is the live permit" "$(rule_is 1)" "ok 203.0.113.7/32"
+
+reset_fake; printf '{"enabled":false,"state":"ok"}' > "$FAKE_DIR/ovh/firewall.json"
+refuses "disabled firewall" "firewall is not enabled with state ok"
+reset_fake; printf '{"enabled":true,"state":"pendingApply"}' > "$FAKE_DIR/ovh/firewall.json"
+refuses "firewall pendingApply" "firewall is not enabled with state ok"
+reset_fake; printf '<html>canary-body</html>' > "$FAKE_DIR/ovh/firewall.json"
+refuses "firewall body not JSON" "firewall answer is not JSON"
+reset_fake
+refuses "wrong OVH_IP" "firewall read answered HTTP 404" OVH_IP=198.51.100.11
+
+for err in 500 401 403 429; do
+  reset_fake; seed_rule 1 198.51.100.22/32
+  refuses "GET rule/1 $err" "GET rule/1 answered HTTP $err" FAKE_ERR="GET rule/1 $err"
+  [[ $err == 500 ]] && hasnt "keys never logged" "$out" "CK-test"
+done
+reset_fake; seed_rule 1 198.51.100.22/32
+refuses "GET rule/1 html" "rule 1 answer is not JSON" FAKE_ERR="GET rule/1 200:html"
+hasnt "rule body never logged" "$out" "canary-body"
+reset_fake; seed_rule 1 198.51.100.22/32
+refuses "GET rule/1 curl failure" "rule/1 failed (curl exit 7)" FAKE_ERR="GET rule/1 000:curl7"
+
+reset_fake; seed_rule 1 198.51.100.22/32
+out=$(run_ovh_env FAKE_ERR="POST rule 409"); is "refused POST exits 1" "$?" "1"
+has "refused POST logged" "$out" "POST rule answered HTTP 409"
+is "refused POST: old rule untouched" "$(rule_is 1)" "ok 198.51.100.22/32"
+hasnt "refused POST deletes nothing" "$(writes)" "DELETE"
+
+reset_fake; seed_rule 1 198.51.100.22/32
+out=$(run_ovh_env FAKE_ERR="DELETE rule/1 404"); is "DELETE answering 404 counts as done" "$?" "0"
+has "DELETE answering 404 was sent" "$(writes)" "DELETE rule/1"
+
+for filter in '.destinationPort="eq 80"' '.tcpOption="established"' '.sourcePort="eq 1024"' '.action="deny"' \
+    '.protocol="udp"' '.fragments=true' '.source="198.51.100.0/24"' '.source="any"'; do
+  reset_fake; seed_rule 1 203.0.113.7/32 ok "$filter"
+  refuses "foreign in 1 ($filter)" "sequence 1 holds a rule this tool does not own"
+done
+
+reset_fake; seed_rule 1 198.51.100.22/32 error
+refuses "unknown rule state" "rule 1 has an unknown state"
+
+reset_fake; seed_rule 1 203.0.113.7/32; seed_rule 5 203.0.113.7/32 ok '.destinationPort="eq 80"'
+refuses "current in 1, foreign in 5" "sequence 5 holds a rule this tool does not own"
+reset_fake; seed_rule 5 203.0.113.7/32; seed_rule 1 203.0.113.7/32 ok '.destinationPort="eq 80"'
+refuses "current in 5, foreign in 1" "sequence 1 holds a rule this tool does not own"
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"
