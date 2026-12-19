@@ -16,6 +16,12 @@ UPDATER="${REPO_ROOT}/updater.sh"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
+# Read before any PATH change, so the curl stub can reach the real one.
+REAL_CURL=$(command -v curl)
+CURL_LOG="$WORK/curl.log"
+FAKE_DIR="$WORK/fake"
+export REAL_CURL WORK CURL_LOG FAKE_DIR
+
 pass=0
 fail=0
 
@@ -117,6 +123,97 @@ is "failing gcloud writes no cache" "$(cache_count)" "0"
 
 out=$(run_updater env FIREWALL_RULES="rule-a")
 has "log lines carry an ISO-8601 timestamp" "$out" "$(date +%Y-%m-%d)T"
+
+# --- curl stub harness -------------------------------------------------------
+mkdir -p "$WORK/ovhbin"
+cp "$REPO_ROOT/tests/fake_curl.sh" "$WORK/ovhbin/curl"
+chmod +x "$WORK/ovhbin/curl"
+
+# Defaults for the fake world: two resolvers agree, the third is down, the
+# firewall is on and has no rules. Also empties the curl log and the pings.
+reset_fake() {
+  rm -rf "$FAKE_DIR"; mkdir -p "$FAKE_DIR" "$WORK/ovhstate"
+  printf '203.0.113.7\n' > "$FAKE_DIR/resolver-1"
+  printf '203.0.113.7\n' > "$FAKE_DIR/resolver-2"
+  printf '{"enabled":true,"state":"ok"}' > "$FAKE_DIR/firewall"
+  : > "$CURL_LOG"; : > "$WORK/pings"
+}
+
+# run_stubbed [ENV-ARGS...] -- [SCRIPT-ARGS...]
+# ENV-ARGS go to env(1), so every -u comes before any VAR=value.
+run_stubbed() {
+  local envargs=()
+  while [[ $# -gt 0 && $1 != -- ]]; do envargs+=("$1"); shift; done
+  shift
+  PATH="$WORK/ovhbin:$PATH" STATE_DIRECTORY="$WORK/ovhstate" \
+    env ${envargs[@]+"${envargs[@]}"} "$UPDATER" "$@" 2>&1
+}
+
+run_ovh_env() {
+  run_stubbed -u CLOUDSDK_ACTIVE_CONFIG_NAME -u FIREWALL_RULES \
+    PROVIDER=ovh OVH_APPLICATION_KEY=AK-test OVH_APPLICATION_SECRET=AS-test \
+    OVH_CONSUMER_KEY=CK-test OVH_IP=198.51.100.10 OVH_SEQUENCES="1 5" \
+    HEALTHCHECK_URL=https://hc.test/uuid \
+    IP_RESOLVERS="https://resolver-1.test/ https://resolver-2.test/ https://resolver-3.test/" \
+    OVH_POLL_INTERVAL=0 OVH_RUN_DEADLINE=30 "$@" --
+}
+
+echo "=== provider and notify ==="
+
+out=$(run_updater env PROVIDER=bogus FIREWALL_RULES=r); is "unknown PROVIDER exits 1" "$?" "1"; has "names PROVIDER" "$out" "PROVIDER"
+
+# bad_ovh VAR=value: the run exits 1, names the variable, and makes no OVH call.
+bad_ovh() {
+  local name=${1%%=*} label
+  label=$(printf '%q' "$1")
+  reset_fake
+  out=$(run_ovh_env "$1"); is "$label exits 1" "$?" "1"
+  has "$label names $name" "$out" "$name"
+  hasnt "$label makes no OVH call" "$(cat "$CURL_LOG")" "ovhcloud"
+}
+bad_ovh OVH_IP=198.51.100.256
+bad_ovh OVH_IP=
+bad_ovh OVH_SEQUENCES="5 5"
+bad_ovh OVH_SEQUENCES="1"
+bad_ovh OVH_SEQUENCES="1 5 9"
+bad_ovh OVH_SEQUENCES="1 19"
+bad_ovh OVH_SEQUENCES="01 5"
+bad_ovh OVH_SEQUENCES="1 x"
+bad_ovh OVH_ADOPT_OPEN=yes
+bad_ovh OVH_APPLICATION_KEY=
+bad_ovh OVH_APPLICATION_SECRET=
+bad_ovh OVH_CONSUMER_KEY=
+bad_ovh OVH_CONSUMER_KEY=$'CK\nX: y'
+bad_ovh HEALTHCHECK_URL=
+bad_ovh HEALTHCHECK_URL=http://hc.test/u
+bad_ovh HEALTHCHECK_URL='https://hc.test/u"x'
+
+reset_fake
+out=$(run_ovh_env OVH_SEQUENCES=" 1  5 "); is "extra spaces accepted" "$?" "0"; has "read as 1 and 5" "$out" "ovh: sequences 1 5"
+out=$(run_ovh_env OVH_SEQUENCES="0 18");   is "0 and 18 accepted" "$?" "0"
+out=$(run_ovh_env OVH_ADOPT_OPEN=);        is "empty OVH_ADOPT_OPEN is unset" "$?" "0"
+out=$(run_ovh_env OVH_ADOPT_OPEN=verify);  is "verify accepted" "$?" "0"
+out=$(run_ovh_env OVH_ADOPT_OPEN=1);       is "1 accepted" "$?" "0"
+out=$(run_ovh_env);                        is "OVH runs without the GCP variables" "$?" "0"
+
+# --notify: reads only HEALTHCHECK_URL and SERVICE_RESULT, always exits 0.
+reset_fake
+run_stubbed SERVICE_RESULT=exit-code HEALTHCHECK_URL=https://hc.test/uuid PROVIDER=bogus -- --notify >/dev/null; is "notify ignores a broken env" "$?" "0"
+is "failure pings /fail" "$(cat "$WORK/pings")" "https://hc.test/uuid/fail"
+reset_fake
+run_stubbed SERVICE_RESULT=success HEALTHCHECK_URL=https://hc.test/uuid -- --notify >/dev/null; is "success pings" "$(cat "$WORK/pings")" "https://hc.test/uuid"
+reset_fake
+run_stubbed SERVICE_RESULT=timeout HEALTHCHECK_URL='https://hc.test/uuid/?rid=x' -- --notify >/dev/null; is "slash and query" "$(cat "$WORK/pings")" "https://hc.test/uuid/fail?rid=x"
+reset_fake
+run_stubbed -u HEALTHCHECK_URL -u SERVICE_RESULT -- --notify >/dev/null; is "unset vars exit 0" "$?" "0"
+is "unset URL calls nothing" "$(wc -l < "$CURL_LOG" | tr -d ' ')" "0"; is "unset URL pings nothing" "$(wc -l < "$WORK/pings" | tr -d ' ')" "0"
+reset_fake
+run_stubbed SERVICE_RESULT=success HEALTHCHECK_URL='https://hc.test/u"x' -- --notify >/dev/null; is "quote in URL exits 0" "$?" "0"
+is "quote in URL pings nothing" "$(wc -l < "$WORK/pings" | tr -d ' ')" "0"
+reset_fake
+run_stubbed HC_FAIL=1 SERVICE_RESULT=success HEALTHCHECK_URL=https://hc.test/uuid -- --notify >/dev/null; is "failing curl still exits 0" "$?" "0"
+hasnt "ping URL never in argv" "$(grep -v '^STDIN:' "$CURL_LOG")" "hc.test/uuid"
+has "ping uses https only" "$(grep -v '^STDIN:' "$CURL_LOG")" " --proto =https "
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"

@@ -2,7 +2,11 @@
 #
 # dynamic-ip-firewall: update GCP firewall rules to allow this host's current public IP.
 #
-# Required environment:
+# PROVIDER selects the mode: gcp (default) or ovh. `--notify` pings
+# HEALTHCHECK_URL and exits 0 (used by ExecStopPost=). OVH mode is a scaffold
+# here: it validates its environment and logs the parsed sequences.
+#
+# Required environment (gcp):
 #   CLOUDSDK_ACTIVE_CONFIG_NAME  gcloud configuration to use (selects account + project).
 #                                Honored by gcloud per-process; no `configurations activate`
 #                                call is needed, and none is made, so this never mutates
@@ -34,13 +38,7 @@ set -euo pipefail
 log() { printf '%s %s\n' "$(date +%Y-%m-%dT%H:%M:%S%z)" "$*" >&2; }
 die() { log "ERROR: $*"; exit 1; }
 
-: "${CLOUDSDK_ACTIVE_CONFIG_NAME:?must be set to a gcloud configuration name}"
-: "${FIREWALL_RULES:?must be set to a space-separated list of firewall rule names}"
-
 IP_RESOLVERS="${IP_RESOLVERS:-https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com}"
-
-STATE_DIR="${STATE_DIRECTORY:-$(cd "$(dirname "$0")" && pwd)}"
-STATE_FILE="${STATE_DIR}/publicip-${CLOUDSDK_ACTIVE_CONFIG_NAME}.txt"
 
 # Reject anything that is not a well-formed dotted-quad. Without this an error
 # page or a rate-limit body from a resolver reaches --source-ranges verbatim.
@@ -59,7 +57,7 @@ is_ipv4() {
 resolve_public_ip() {
   local url ip
   for url in $IP_RESOLVERS; do
-    ip=$(curl -fsS --max-time 10 "$url" 2>/dev/null | tr -d '[:space:]') || {
+    ip=$(curl -4 -fsS --max-time 10 "$url" 2>/dev/null | tr -d '[:space:]') || {
       log "resolver $url failed; trying next"
       continue
     }
@@ -72,51 +70,127 @@ resolve_public_ip() {
   return 1
 }
 
-PUBLIC_IP=$(resolve_public_ip) || die "could not determine public IP from any of: $IP_RESOLVERS"
+# --notify: called by ExecStopPost= on every run, so a failed run still pings.
+# Reads only HEALTHCHECK_URL and SERVICE_RESULT, validates nothing else and never
+# fails. The ping URL is itself the credential, so it goes to curl on stdin and
+# never appears in argv.
+notify() {
+  local url=${HEALTHCHECK_URL:-} base query=""
+  [[ -n $url ]] || return 0
+  if [[ $url == *[[:space:]\"\\]* ]]; then
+    log "notify: HEALTHCHECK_URL holds a quote, backslash or whitespace; ping skipped"
+    return 0
+  fi
+  base=${url%%\?*}
+  [[ $url == *\?* ]] && query="?${url#*\?}"
+  base=${base%/}
+  [[ ${SERVICE_RESULT:-} == success ]] || base="$base/fail"
+  printf 'url = "%s%s"\n' "$base" "$query" |
+    curl -fsS --proto =https --max-redirs 0 --max-time 10 -K - >/dev/null ||
+    log "notify: ping failed"
+  return 0
+}
 
-# Exact whole-line comparison. A substring match here would treat a new IP that
-# happens to be a prefix of the cached one (1.2.3.4 vs 1.2.3.45) as unchanged.
-CACHED_IP=$(cat "$STATE_FILE" 2>/dev/null || true)
-if [[ $CACHED_IP == "$PUBLIC_IP" ]]; then
-  log "unchanged, nothing to do"
+# OVH mode: check every variable before any API call. Messages name the
+# variable and never print its value (the credentials and the ping URL are secrets).
+validate_ovh_env() {
+  local v seq=() s
+  is_ipv4 "${OVH_IP:-}" || die "OVH_IP must be an IPv4 address"
+  read -r -a seq <<<"${OVH_SEQUENCES:-}"
+  (( ${#seq[@]} == 2 )) || die "OVH_SEQUENCES must hold exactly two integers from 0 to 18"
+  for s in "${seq[@]}"; do
+    [[ $s =~ ^(0|[1-9][0-9]?)$ ]] || die "OVH_SEQUENCES must hold integers from 0 to 18, no leading zeros"
+    (( s <= 18 )) || die "OVH_SEQUENCES must hold integers from 0 to 18"
+  done
+  [[ ${seq[0]} != "${seq[1]}" ]] || die "OVH_SEQUENCES must hold two different integers"
+  OVH_SEQ_A=${seq[0]}
+  OVH_SEQ_B=${seq[1]}
+  case ${OVH_ADOPT_OPEN:-} in
+    ""|verify|1) ;;
+    *) die "OVH_ADOPT_OPEN must be unset, verify or 1" ;;
+  esac
+  for v in OVH_APPLICATION_KEY OVH_APPLICATION_SECRET OVH_CONSUMER_KEY; do
+    [[ -n ${!v:-} ]] || die "$v must be set"
+    [[ ${!v} != *[$'\n\r']* ]] || die "$v must not hold a newline"
+  done
+  [[ ${HEALTHCHECK_URL:-} =~ ^https://[^[:space:]\"\\]+$ ]] ||
+    die "HEALTHCHECK_URL must be set to an https:// URL with no quote, backslash or whitespace"
+  command -v jq >/dev/null || die "jq is required in OVH mode"
+  command -v flock >/dev/null || die "flock is required in OVH mode"
+}
+
+run_ovh() {
+  # scaffold: Task 7 replaces this line with the real run.
+  log "ovh: sequences $OVH_SEQ_A $OVH_SEQ_B"
+  exit 0
+}
+
+run_gcp() {
+  : "${CLOUDSDK_ACTIVE_CONFIG_NAME:?must be set to a gcloud configuration name}"
+  : "${FIREWALL_RULES:?must be set to a space-separated list of firewall rule names}"
+
+  local STATE_DIR STATE_FILE
+  STATE_DIR="${STATE_DIRECTORY:-$(cd "$(dirname "$0")" && pwd)}"
+  STATE_FILE="${STATE_DIR}/publicip-${CLOUDSDK_ACTIVE_CONFIG_NAME}.txt"
+
+  PUBLIC_IP=$(resolve_public_ip) || die "could not determine public IP from any of: $IP_RESOLVERS"
+
+  # Exact whole-line comparison. A substring match here would treat a new IP that
+  # happens to be a prefix of the cached one (1.2.3.4 vs 1.2.3.45) as unchanged.
+  CACHED_IP=$(cat "$STATE_FILE" 2>/dev/null || true)
+  if [[ $CACHED_IP == "$PUBLIC_IP" ]]; then
+    log "unchanged, nothing to do"
+    exit 0
+  fi
+
+  log "public IP is $PUBLIC_IP (cached: ${CACHED_IP:-none})"
+
+  # Ingress rules carry sourceRanges, egress rules carry destinationRanges, and
+  # gcloud rejects the wrong flag outright. Ask the API which one this is rather
+  # than making the operator label each rule in FIREWALL_RULES. Costs one extra
+  # call per rule, and only on runs where the IP actually changed.
+  range_flag_for() {
+    local rule=$1 direction
+    direction=$(gcloud compute firewall-rules describe "$rule" \
+      --format='value(direction)' 2>/dev/null | tr -d '[:space:]')
+    case $direction in
+      INGRESS) printf '%s' --source-ranges ;;
+      EGRESS)  printf '%s' --destination-ranges ;;
+      *) return 1 ;;
+    esac
+  }
+
+  failed=0
+  for rule in $FIREWALL_RULES; do
+    if ! range_flag=$(range_flag_for "$rule"); then
+      log "FAILED to determine direction for $rule; skipping"
+      failed=1
+      continue
+    fi
+    log "updating firewall rule $rule (${range_flag#--}) -> ${PUBLIC_IP}/32"
+    if gcloud compute firewall-rules update "$rule" \
+        "${range_flag}=${PUBLIC_IP}/32" --quiet; then
+      log "updated $rule"
+    else
+      log "FAILED to update $rule"
+      failed=1
+    fi
+  done
+
+  (( failed == 0 )) || die "one or more rules failed; cache not written, will retry next run"
+
+  printf '%s\n' "$PUBLIC_IP" > "$STATE_FILE"
+  log "all rules updated; cached $PUBLIC_IP"
+}
+
+if [[ ${1:-} == --notify ]]; then
+  notify
   exit 0
 fi
 
-log "public IP is $PUBLIC_IP (cached: ${CACHED_IP:-none})"
-
-# Ingress rules carry sourceRanges, egress rules carry destinationRanges, and
-# gcloud rejects the wrong flag outright. Ask the API which one this is rather
-# than making the operator label each rule in FIREWALL_RULES. Costs one extra
-# call per rule, and only on runs where the IP actually changed.
-range_flag_for() {
-  local rule=$1 direction
-  direction=$(gcloud compute firewall-rules describe "$rule" \
-    --format='value(direction)' 2>/dev/null | tr -d '[:space:]')
-  case $direction in
-    INGRESS) printf '%s' --source-ranges ;;
-    EGRESS)  printf '%s' --destination-ranges ;;
-    *) return 1 ;;
-  esac
-}
-
-failed=0
-for rule in $FIREWALL_RULES; do
-  if ! range_flag=$(range_flag_for "$rule"); then
-    log "FAILED to determine direction for $rule; skipping"
-    failed=1
-    continue
-  fi
-  log "updating firewall rule $rule (${range_flag#--}) -> ${PUBLIC_IP}/32"
-  if gcloud compute firewall-rules update "$rule" \
-      "${range_flag}=${PUBLIC_IP}/32" --quiet; then
-    log "updated $rule"
-  else
-    log "FAILED to update $rule"
-    failed=1
-  fi
-done
-
-(( failed == 0 )) || die "one or more rules failed; cache not written, will retry next run"
-
-printf '%s\n' "$PUBLIC_IP" > "$STATE_FILE"
-log "all rules updated; cached $PUBLIC_IP"
+PROVIDER="${PROVIDER:-gcp}"
+case $PROVIDER in
+  gcp) run_gcp ;;
+  ovh) validate_ovh_env; run_ovh ;;
+  *) die "PROVIDER must be gcp or ovh, got: $PROVIDER" ;;
+esac
