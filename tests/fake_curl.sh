@@ -7,7 +7,12 @@
 # Environment (exported by run_tests.sh): REAL_CURL, WORK, CURL_LOG, FAKE_DIR,
 # HC_FAIL, OVH_APPLICATION_KEY, OVH_APPLICATION_SECRET, OVH_CONSUMER_KEY and the
 # FAKE_* knobs (FAKE_SKEW, FAKE_AUTH_TIME, FAKE_ERR, FAKE_CREATE_POLLS,
-# FAKE_DELETE_POLLS, FAKE_POST_404_POLLS).
+# FAKE_DELETE_POLLS, FAKE_POST_404_POLLS, FAKE_WRITE_CODE, FAKE_MUTATE, FAKE_SLEEP).
+#
+# FAKE_WRITE_CODE: the code a successful POST or DELETE answers (default 200).
+# FAKE_MUTATE="SEQ N FILTER": on the Nth GET of rule SEQ since its last write,
+# apply the jq FILTER to the rule first, or remove it if FILTER is "gone".
+# FAKE_SLEEP="SUFFIX SECS": sleep SECS before answering a URL ending in SUFFIX.
 
 set -uo pipefail
 
@@ -115,6 +120,15 @@ rule_get() {
   [[ -f $f ]] || { ovh_reply 404 '{"message":"not found"}'; return; }
   n=$(( $(cat "$c" 2>/dev/null || echo 0) + 1 ))
   printf '%s\n' "$n" > "$c"
+  if [[ ${FAKE_MUTATE:-} == "$1 $n "* ]]; then
+    lim=${FAKE_MUTATE#"$1 $n "}
+    if [[ $lim == gone ]]; then
+      rm -f "$f" "$c" "$FAKE_DIR/ovh/posted-$1"
+      ovh_reply 404 '{"message":"not found"}'
+      return
+    fi
+    jq -c "$lim" "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  fi
   if [[ -f $FAKE_DIR/ovh/posted-$1 ]]; then
     p404=${FAKE_POST_404_POLLS:-0}
     (( n <= p404 )) && { ovh_reply 404 '{"message":"not found"}'; return; }
@@ -153,7 +167,7 @@ rule_post() {
   jq -cn --argjson seq "$seq" --arg src "$src" '{sequence:$seq,action:"permit",protocol:"tcp",source:$src,destinationPort:"eq 22",sourcePort:null,tcpOption:null,fragments:false,state:"creationPending"}' > "$f"
   rm -f "$FAKE_DIR/ovh/gets-$seq"
   : > "$FAKE_DIR/ovh/posted-$seq"
-  ovh_reply 200 "$(cat "$f")"
+  ovh_reply "${FAKE_WRITE_CODE:-200}" "$(cat "$f")"
 }
 
 # OVH refuses to delete a rule that is still being created.
@@ -168,8 +182,10 @@ rule_delete() {
   log_call "DELETE rule/$1"
   jq -c '.state = "removalPending"' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
   rm -f "$FAKE_DIR/ovh/gets-$1" "$FAKE_DIR/ovh/posted-$1"
-  ovh_reply 200 'null'
+  ovh_reply "${FAKE_WRITE_CODE:-200}" 'null'
 }
+
+if [[ -n ${FAKE_SLEEP:-} && $url == *"${FAKE_SLEEP% *}" ]]; then sleep "${FAKE_SLEEP##* }"; fi
 
 case $url in
   file://*)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# dynamic-ip-firewall: update GCP firewall rules to allow this host's current public IP.
+# dynamic-ip-firewall: keep firewall rules (GCP or OVH) open to this host's current public IP.
 #
 # PROVIDER selects the mode: gcp (default) or ovh. `--notify` pings
 # HEALTHCHECK_URL and exits 0 (used by ExecStopPost=). OVH mode keeps one live
@@ -134,6 +134,7 @@ notify() {
 validate_ovh_env() {
   local v seqs=() s
   is_ipv4 "${OVH_IP:-}" || die "OVH_IP must be an IPv4 address"
+  [[ ${OVH_SEQUENCES:-} != *$'\n'* ]] || die "OVH_SEQUENCES must be on one line"
   read -r -a seqs <<<"${OVH_SEQUENCES:-}"
   (( ${#seqs[@]} == 2 )) || die "OVH_SEQUENCES must hold exactly two integers from 0 to 18"
   for s in "${seqs[@]}"; do
@@ -154,13 +155,16 @@ validate_ovh_env() {
   [[ ${HEALTHCHECK_URL:-} =~ ^https://[^[:space:]\"\\]+$ ]] ||
     die "HEALTHCHECK_URL must be set to an https:// URL with no quote, backslash or whitespace"
   # Checked as digits because bash arithmetic would run code in any other value.
-  [[ ${OVH_RUN_DEADLINE:-240} =~ ^[1-9][0-9]*$ ]] || die "OVH_RUN_DEADLINE must be a whole number of seconds"
+  # At most 270, so TimeoutStartSec=5min leaves room for one capped call and --notify.
+  [[ ${OVH_RUN_DEADLINE:-240} =~ ^[1-9][0-9]{0,2}$ ]] || die "OVH_RUN_DEADLINE must be a whole number of seconds from 1 to 270"
+  (( OVH_RUN_DEADLINE <= 270 )) || die "OVH_RUN_DEADLINE must be a whole number of seconds from 1 to 270"
   [[ ${OVH_POLL_INTERVAL:-5} =~ ^(0|[1-9][0-9]*)$ ]] || die "OVH_POLL_INTERVAL must be a whole number of seconds"
   command -v jq >/dev/null || die "jq is required in OVH mode"
   command -v flock >/dev/null || die "flock is required in OVH mode"
 }
 
 OVH_API_BASE="${OVH_API_BASE:-https://api.us.ovhcloud.com/1.0}"
+OVH_API_BASE=${OVH_API_BASE%/}
 OVH_OFFSET=0  # seconds to add to the local clock to match OVH's
 OVH_RUN_DEADLINE="${OVH_RUN_DEADLINE:-240}"
 OVH_POLL_INTERVAL="${OVH_POLL_INTERVAL:-5}"
@@ -177,29 +181,48 @@ ovh_sign() {
   printf '$1$%s\n' "${h%% *}"
 }
 
+# Set OVH_TIMEOUTS to curl's timeouts: 10 s to connect and 20 s in all, each
+# capped by the time left before the deadline, never below 1 s.
+ovh_timeouts() {
+  local left
+  left=$(time_left)
+  (( left > 0 )) || left=1
+  OVH_TIMEOUTS=(--connect-timeout "$(( left < 10 ? left : 10 ))" --max-time "$(( left < 20 ? left : 20 ))")
+}
+
+# need_time WHAT: die if the deadline has passed, before starting WHAT.
+need_time() {
+  (( $(time_left) > 0 )) || die "ovh: deadline passed before $1"
+}
+
 # Set OVH_OFFSET from OVH's clock, so a skewed local clock still signs correctly.
 ovh_time_offset() {
   local out rc=0 server
-  out=$(curl -sS --proto =https --max-redirs 0 --connect-timeout 10 --max-time 20 \
+  need_time /auth/time
+  ovh_timeouts
+  out=$(curl -sS --proto =https --max-redirs 0 "${OVH_TIMEOUTS[@]}" \
     -w '%{http_code}' "$OVH_API_BASE/auth/time") || rc=$?
   (( rc == 0 )) || die "ovh: /auth/time request failed (curl exit $rc)"
   server=$(tr -d '[:space:]' <<<"${out%???}")
   [[ ${out: -3} == 200 && $server =~ ^[0-9]+$ ]] || die "ovh: /auth/time answered HTTP ${out: -3} with no timestamp"
-  OVH_OFFSET=$(( server - $(date +%s) ))
+  OVH_OFFSET=$(( 10#$server - $(date +%s) ))
 }
 
 # ovh_call METHOD PATH [BODY]: signed request. Sets OVH_STATUS and OVH_BODY and
 # returns 1 if curl itself fails. Call it directly, never inside $( ), or the
 # globals are lost. The keys go to curl on stdin, never argv. OVH_BODY is never logged.
+# A write (POST or DELETE) is never started once the deadline has passed.
 ovh_call() {
   OVH_STATUS="" OVH_BODY=""
   local method=$1 url="$OVH_API_BASE$2" body=${3:-} ts sig out rc=0 data=()
+  [[ $method == GET ]] || need_time "$method $2"
+  ovh_timeouts
   ts=$(( $(date +%s) + OVH_OFFSET ))
   sig=$(ovh_sign "$method" "$url" "$body" "$ts")
   [[ -z $body ]] || data=(--data-binary "$body")
   out=$(printf '%s\n' "X-Ovh-Application: $OVH_APPLICATION_KEY" "X-Ovh-Consumer: $OVH_CONSUMER_KEY" \
       "X-Ovh-Timestamp: $ts" "X-Ovh-Signature: $sig" "Content-Type: application/json" |
-    curl -sS --proto =https --max-redirs 0 --connect-timeout 10 --max-time 20 \
+    curl -sS --proto =https --max-redirs 0 "${OVH_TIMEOUTS[@]}" \
       -w '%{http_code}' -X "$method" -H @- ${data[@]+"${data[@]}"} "$url") || rc=$?
   if (( rc != 0 )); then
     log "ovh: $method $2 failed (curl exit $rc)"
@@ -249,15 +272,36 @@ classify_slot() {
   printf -v "STATE_$seq" '%s' "$state"
 }
 
-# wait_rule SEQ ok|absent: poll rule SEQ until it reaches that state. Returns 1
-# at the deadline. While waiting for ok, a 404 means "not visible yet".
+# wait_rule SEQ absent|live|deletable: poll rule SEQ. Returns 0 once it is
+# reached and 1 at the deadline. Dies when the rule turns into anything else.
+#   absent     the rule is gone.
+#   live       our permit is ok. While it is absent (a 404 right after the POST)
+#              or our permit is creationPending, keep polling.
+#   deletable  the rule is ok and still the class it was, or it is gone. Read
+#              CLASS_<SEQ> afterwards to tell which.
 wait_rule() {
-  local seq=$1 want=$2 class state left
+  local seq=$1 want=$2 class state was left
+  class=CLASS_$seq was=${!class}
   while :; do
     classify_slot "$seq"
     class=CLASS_$seq state=STATE_$seq
-    if [[ $want == absent ]]; then [[ ${!class} == absent ]] && return 0
-    else [[ ${!state} == ok ]] && return 0; fi
+    class=${!class} state=${!state}
+    case $want in
+      absent) [[ $class != absent ]] || return 0 ;;
+      live)
+        case $class in
+          ours-current) [[ $state != ok ]] || return 0 ;;
+          absent) ;;
+          *) die "ovh: rule $seq is $class while waiting for our permit; touching nothing more" ;;
+        esac ;;
+      deletable)
+        case $class in
+          absent) return 0 ;;
+          removing) ;;
+          "$was") [[ $state != ok ]] || return 0 ;;
+          *) die "ovh: rule $seq is $class before its delete; touching nothing more" ;;
+        esac ;;
+    esac
     left=$(time_left)
     (( left > 0 )) || return 1
     sleep "$(( OVH_POLL_INTERVAL < left ? OVH_POLL_INTERVAL : left ))"
@@ -269,21 +313,26 @@ create_permit() {
   local seq=$1 body
   body=$(jq -cn --argjson seq "$seq" --arg src "$2/32" '{action:"permit",destinationPort:22,protocol:"tcp",sequence:$seq,source:$src}')
   ovh_call POST "$OVH_FW/rule" "$body" || die "ovh: creating rule $seq failed"
-  [[ $OVH_STATUS == 200 ]] || die "ovh: POST rule answered HTTP $OVH_STATUS for sequence $seq"
-  wait_rule "$seq" ok || die "ovh: deadline passed waiting for rule $seq to become ok"
+  [[ $OVH_STATUS == 2?? ]] || die "ovh: POST rule answered HTTP $OVH_STATUS for sequence $seq"
+  wait_rule "$seq" live || die "ovh: deadline passed waiting for rule $seq to become ok"
   log "created permit for $2/32 in sequence $seq"
 }
 
 # delete_slot SEQ: delete rule SEQ and wait until it is gone. A 404 is done.
 delete_slot() {
-  local seq=$1 st=STATE_$1
+  local seq=$1 st=STATE_$1 c=CLASS_$1
   # OVH refuses to delete a rule that is still being created.
-  [[ ${!st} != creationPending ]] || wait_rule "$seq" ok ||
-    die "ovh: deadline passed waiting for rule $seq to become ok"
+  if [[ ${!st} == creationPending ]]; then
+    wait_rule "$seq" deletable || die "ovh: deadline passed waiting for rule $seq to become ok"
+    if [[ ${!c} == absent ]]; then
+      log "rule $seq went before its delete"
+      return 0
+    fi
+  fi
   ovh_call DELETE "$OVH_FW/rule/$seq" || die "ovh: deleting rule $seq failed"
   case $OVH_STATUS in
     404) ;;
-    200) wait_rule "$seq" absent || die "ovh: deadline passed waiting for rule $seq to go" ;;
+    2??) wait_rule "$seq" absent || die "ovh: deadline passed waiting for rule $seq to go" ;;
     *) die "ovh: DELETE rule/$seq answered HTTP $OVH_STATUS" ;;
   esac
   log "deleted rule $seq"
@@ -315,7 +364,7 @@ run_ovh() {
   # Step 3: a current permit still being created must go live first.
   if [[ -n $current ]]; then
     st=STATE_$current
-    [[ ${!st} == ok ]] || wait_rule "$current" ok || die "ovh: deadline passed waiting for rule $current to become ok"
+    [[ ${!st} == ok ]] || wait_rule "$current" live || die "ovh: deadline passed waiting for rule $current to become ok"
   else
     # Step 4: first absent slot, else first removing slot, else first stale
     # slot, in OVH_SEQUENCES order. Never an open slot.
@@ -358,7 +407,7 @@ with_lock() {
   lock="$dir/ovh-$OVH_IP.lock"
   left=$(time_left)
   (( left > 0 )) || die "ovh: deadline passed before taking the lock $lock"
-  exec 9>"$lock" || die "ovh: cannot open the lock $lock"
+  { exec 9>"$lock"; } || die "ovh: cannot open the lock $lock"
   flock -w "$left" 9 || die "ovh: lock $lock still held at the deadline"
 }
 

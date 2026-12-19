@@ -181,6 +181,7 @@ bad_ovh OVH_SEQUENCES="1 5 9"
 bad_ovh OVH_SEQUENCES="1 19"
 bad_ovh OVH_SEQUENCES="01 5"
 bad_ovh OVH_SEQUENCES="1 x"
+bad_ovh OVH_SEQUENCES=$'1 5\n9'
 bad_ovh OVH_ADOPT_OPEN=yes
 bad_ovh OVH_APPLICATION_KEY=
 bad_ovh OVH_APPLICATION_SECRET=
@@ -189,7 +190,11 @@ bad_ovh OVH_CONSUMER_KEY=$'CK\nX: y'
 bad_ovh HEALTHCHECK_URL=
 bad_ovh HEALTHCHECK_URL=http://hc.test/u
 bad_ovh HEALTHCHECK_URL='https://hc.test/u"x'
+bad_ovh 'HEALTHCHECK_URL=https://hc.test/u\x'
+bad_ovh 'HEALTHCHECK_URL=https://hc.test/u x'
 bad_ovh OVH_RUN_DEADLINE=0x10
+bad_ovh OVH_RUN_DEADLINE=271
+bad_ovh OVH_RUN_DEADLINE=99999999999999999999
 bad_ovh OVH_POLL_INTERVAL='a[0]'
 
 reset_fake
@@ -198,6 +203,7 @@ out=$(run_ovh_env OVH_SEQUENCES="0 18");   is "0 and 18 accepted" "$?" "0"
 out=$(run_ovh_env OVH_ADOPT_OPEN=);        is "empty OVH_ADOPT_OPEN is unset" "$?" "0"
 out=$(run_ovh_env OVH_ADOPT_OPEN=verify);  is "verify accepted" "$?" "0"
 out=$(run_ovh_env OVH_ADOPT_OPEN=1);       is "1 accepted" "$?" "0"
+out=$(run_ovh_env OVH_RUN_DEADLINE=270);   is "deadline 270 accepted" "$?" "0"
 out=$(run_ovh_env);                        is "OVH runs without the GCP variables" "$?" "0"
 
 # --notify: reads only HEALTHCHECK_URL and SERVICE_RESULT, always exits 0.
@@ -358,6 +364,11 @@ reset_fake; seed_rule 1 198.51.100.22/32
 out=$(run_ovh_env FAKE_ERR="DELETE rule/1 404"); is "DELETE answering 404 counts as done" "$?" "0"
 has "DELETE answering 404 was sent" "$(writes)" "DELETE rule/1"
 
+reset_fake; seed_rule 1 198.51.100.22/32
+out=$(run_ovh_env FAKE_WRITE_CODE=204); is "POST and DELETE answering 204 exit 0" "$?" "0"
+is "answering 204: creates in 5, then deletes 1" "$(writes)" $'POST rule seq=5\nDELETE rule/1'
+is "answering 204: rule 1 gone" "$(rule_is 1)" ""
+
 for filter in '.destinationPort="eq 80"' '.tcpOption="established"' '.sourcePort="eq 1024"' '.action="deny"' \
     '.protocol="udp"' '.fragments=true' '.source="198.51.100.0/24"' '.source="any"'; do
   reset_fake; seed_rule 1 203.0.113.7/32 ok "$filter"
@@ -396,6 +407,22 @@ out=$(run_ovh_env FAKE_CREATE_POLLS=3); is "pending stale in 1 exits 0" "$?" "0"
 is "pending stale in 1: creates in 5, then deletes 1" "$(writes)" $'POST rule seq=5\nDELETE rule/1'
 has "pending stale in 1 is read again before its delete" "$(ovh_calls | grep -E '^POST|rule/1')" $'POST rule seq=5\nGET rule/1'
 hasnt "pending stale in 1: no delete refused" "$(ovh_calls)" "400"
+
+reset_fake; seed_rule 5 198.51.100.22/32
+out=$(run_ovh_env FAKE_MUTATE='1 1 .destinationPort="eq 80"'); is "foreign rule in the target during the wait exits 1" "$?" "1"
+has "foreign rule in the target is logged" "$out" "rule 1 is foreign while waiting for our permit"
+is "foreign rule in the target: only the POST" "$(writes)" "POST rule seq=1"
+is "foreign rule in the target: rule 5 kept" "$(rule_is 5)" "ok 198.51.100.22/32"
+
+reset_fake; seed_rule 1 198.51.100.22/32 creationPending
+out=$(run_ovh_env FAKE_MUTATE='1 2 gone'); is "pending stale gone before its delete exits 0" "$?" "0"
+is "pending stale gone before its delete: no DELETE" "$(writes)" "POST rule seq=5"
+has "pending stale gone before its delete is logged" "$out" "rule 1 went before its delete"
+
+reset_fake; seed_rule 1 198.51.100.22/32 creationPending
+out=$(run_ovh_env FAKE_MUTATE='1 2 .destinationPort="eq 80"'); is "pending stale turned foreign exits 1" "$?" "1"
+has "pending stale turned foreign is logged" "$out" "rule 1 is foreign before its delete"
+is "pending stale turned foreign: no DELETE" "$(writes)" "POST rule seq=5"
 
 reset_fake; seed_rule 1 198.51.100.22/32 removalPending; seed_rule 5 198.51.100.23/32
 out=$(run_ovh_env FAKE_DELETE_POLLS=3); is "removing in 1, stale in 5 exits 0" "$?" "0"
@@ -481,6 +508,35 @@ if (( elapsed <= 5 )); then ok "deadline stops within 5 s"; else bad "deadline s
 has "deadline logged" "$out" "deadline passed"
 hasnt "deadline deletes nothing" "$(writes)" "DELETE"
 is "deadline: rule 1 still present" "$(rule_is 1)" "ok 198.51.100.22/32"
+
+# The lock is waited for, then a slow resolver uses up the rest of the time.
+reset_fake; seed_rule 1 198.51.100.22/32; hold_lock 1
+out=$(run_ovh_env OVH_RUN_DEADLINE=2 FAKE_SLEEP="resolver-1.test/ 1"); is "no time left after the lock exits 1" "$?" "1"
+has "no time left after the lock is logged" "$out" "deadline passed before /auth/time"
+hasnt "no time left after the lock: no OVH call" "$(cat "$CURL_LOG")" "ovhcloud"
+is "no time left after the lock writes nothing" "$(writes)" ""
+wait "$LOCK_HOLDER_PID" 2>/dev/null
+
+reset_fake; seed_rule 1 198.51.100.22/32
+out=$(run_ovh_env OVH_RUN_DEADLINE=2 FAKE_SLEEP="firewall/198.51.100.10 2"); is "no time left before POST exits 1" "$?" "1"
+has "no time left before POST is logged" "$out" "deadline passed before POST"
+is "no time left before POST writes nothing" "$(writes)" ""
+
+reset_fake; out=$(run_ovh_env)
+has "OVH call timeouts with time to spare" "$(grep auth/time "$CURL_LOG")" " --connect-timeout 10 --max-time 20 "
+reset_fake; out=$(run_ovh_env OVH_RUN_DEADLINE=3)
+if grep auth/time "$CURL_LOG" | grep -Eq -- ' --connect-timeout [1-3] --max-time [1-3] '; then ok "OVH call timeouts capped by the time left"
+else bad "OVH call timeouts capped by the time left" "both at most 3" "$(grep auth/time "$CURL_LOG")"; fi
+
+reset_fake
+out=$(run_ovh_env STATE_DIRECTORY="$WORK/missing"); is "unopenable lock exits 1" "$?" "1"
+has "unopenable lock is logged" "$out" "cannot open the lock"
+
+echo "=== repo hygiene ==="
+
+if grep -qxF 'ovh-*.lock' "$REPO_ROOT/.gitignore"; then ok ".gitignore covers the OVH lock"
+else bad ".gitignore covers the OVH lock" "a line ovh-*.lock" "none"; fi
+hasnt "setup_env.sh holds no OVH variable" "$(cat "$REPO_ROOT/setup_env.sh")" "OVH_"
 
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"
