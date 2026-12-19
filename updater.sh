@@ -157,10 +157,61 @@ validate_ovh_env() {
   command -v flock >/dev/null || die "flock is required in OVH mode"
 }
 
+OVH_API_BASE="${OVH_API_BASE:-https://api.us.ovhcloud.com/1.0}"
+OVH_OFFSET=0  # seconds to add to the local clock to match OVH's
+
+# Print the OVH signature: "$1$" + sha1 of AS+CK+METHOD+URL+BODY+TIMESTAMP, joined by "+".
+ovh_sign() {
+  local h
+  if command -v sha1sum >/dev/null; then
+    h=$(printf '%s' "$OVH_APPLICATION_SECRET+$OVH_CONSUMER_KEY+$1+$2+$3+$4" | sha1sum)
+  else
+    h=$(printf '%s' "$OVH_APPLICATION_SECRET+$OVH_CONSUMER_KEY+$1+$2+$3+$4" | shasum -a 1)
+  fi
+  # shellcheck disable=SC2016  # literal "$1$" prefix
+  printf '$1$%s\n' "${h%% *}"
+}
+
+# Set OVH_OFFSET from OVH's clock, so a skewed local clock still signs correctly.
+ovh_time_offset() {
+  local out rc=0 server
+  out=$(curl -sS --proto =https --max-redirs 0 --connect-timeout 10 --max-time 20 \
+    -w '%{http_code}' "$OVH_API_BASE/auth/time") || rc=$?
+  (( rc == 0 )) || die "ovh: /auth/time request failed (curl exit $rc)"
+  server=$(tr -d '[:space:]' <<<"${out%???}")
+  [[ ${out: -3} == 200 && $server =~ ^[0-9]+$ ]] || die "ovh: /auth/time answered HTTP ${out: -3} with no timestamp"
+  OVH_OFFSET=$(( server - $(date +%s) ))
+}
+
+# ovh_call METHOD PATH [BODY]: signed request. Sets OVH_STATUS and OVH_BODY and
+# returns 1 if curl itself fails. Call it directly, never inside $( ), or the
+# globals are lost. The keys go to curl on stdin, never argv. OVH_BODY is never logged.
+ovh_call() {
+  local method=$1 url="$OVH_API_BASE$2" body=${3:-} ts sig out rc=0 data=()
+  ts=$(( $(date +%s) + OVH_OFFSET ))
+  sig=$(ovh_sign "$method" "$url" "$body" "$ts")
+  [[ -z $body ]] || data=(--data-binary "$body")
+  out=$(printf '%s\n' "X-Ovh-Application: $OVH_APPLICATION_KEY" "X-Ovh-Consumer: $OVH_CONSUMER_KEY" \
+      "X-Ovh-Timestamp: $ts" "X-Ovh-Signature: $sig" "Content-Type: application/json" |
+    curl -sS --proto =https --max-redirs 0 --connect-timeout 10 --max-time 20 \
+      -w '%{http_code}' -X "$method" -H @- ${data[@]+"${data[@]}"} "$url") || rc=$?
+  if (( rc != 0 )); then
+    log "ovh: $method $2 failed (curl exit $rc)"
+    return 1
+  fi
+  OVH_STATUS=${out: -3}
+  OVH_BODY=${out%???}
+}
+
 run_ovh() {
   local PUBLIC_IP
   PUBLIC_IP=$(resolve_quorum_ip) || die "no two resolvers agree on a public IPv4 address (asked: $IP_RESOLVERS)"
   log "public IP is $PUBLIC_IP"
+  ovh_time_offset
+  ovh_call GET "/ip/${OVH_IP}%2F32/firewall/$OVH_IP" || die "ovh: firewall read failed"
+  [[ $OVH_STATUS == 200 ]] || die "ovh: firewall read answered HTTP $OVH_STATUS"
+  # scaffold: Task 7 replaces these two lines with the real run.
+  log "firewall $(jq -r '"enabled=\(.enabled) state=\(.state)"' <<<"$OVH_BODY")"
   # scaffold: Task 7 replaces this line with the real run.
   log "ovh: sequences $OVH_SEQ_A $OVH_SEQ_B"
   exit 0
@@ -226,6 +277,13 @@ run_gcp() {
 
 if [[ ${1:-} == --notify ]]; then
   notify
+  exit 0
+fi
+
+# Test-only: lets tests/run_tests.sh check ovh_sign against vectors computed
+# outside this script. Not part of the service interface.
+if [[ ${1:-} == --ovh-sign ]]; then
+  ovh_sign "$2" "$3" "$4" "$5"
   exit 0
 fi
 

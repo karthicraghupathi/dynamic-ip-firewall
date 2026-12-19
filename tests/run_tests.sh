@@ -135,7 +135,8 @@ reset_fake() {
   rm -rf "$FAKE_DIR"; mkdir -p "$FAKE_DIR" "$WORK/ovhstate"
   printf '203.0.113.7\n' > "$FAKE_DIR/resolver-1"
   printf '203.0.113.7\n' > "$FAKE_DIR/resolver-2"
-  printf '{"enabled":true,"state":"ok"}' > "$FAKE_DIR/firewall"
+  mkdir "$FAKE_DIR/ovh"
+  printf '{"enabled":true,"state":"ok"}' > "$FAKE_DIR/ovh/firewall.json"
   : > "$CURL_LOG"; : > "$WORK/pings"
 }
 
@@ -251,6 +252,25 @@ out=$(run_ovh_env IP_RESOLVERS="https://resolver-1.test/ https://resolver-1.test
 
 reset_fake; rm -f "$FAKE_DIR"/resolver-*
 out=$(run_ovh_env); is "no resolver answers exits 1" "$?" "1"; has "no answer logged" "$out" "no two resolvers agree"
+
+echo "=== signed OVH calls ==="
+
+B=https://api.us.ovhcloud.com/1.0/ip/198.51.100.10%2F32/firewall/198.51.100.10
+# shellcheck disable=SC2016  # literal "$1$" prefix
+is "GET signature" "$(OVH_APPLICATION_SECRET=AS-test OVH_CONSUMER_KEY=CK-test "$UPDATER" --ovh-sign GET "$B/rule/5" "" 1766160000)" \
+   '$1$464ad8a2942cd7bc3e3e9572c998d4824b724033'
+# shellcheck disable=SC2016  # literal "$1$" prefix
+is "POST signature" "$(OVH_APPLICATION_SECRET=AS-test OVH_CONSUMER_KEY=CK-test "$UPDATER" --ovh-sign POST "$B/rule" \
+   '{"action":"permit","destinationPort":22,"protocol":"tcp","sequence":5,"source":"203.0.113.7/32"}' 1766160000)" \
+   '$1$f5ce2c155f6b07f0151c06d2e09f45c296dd3268'
+reset_fake; out=$(run_ovh_env); is "signed GET accepted by the fake" "$?" "0"; has "read firewall" "$out" "firewall enabled=true state=ok"
+ARGV=$(grep -v '^STDIN:' "$CURL_LOG")
+hasnt "application key off argv" "$ARGV" "AK-test"; hasnt "consumer key off argv" "$ARGV" "CK-test"
+hasnt "secret never sent" "$(cat "$CURL_LOG")" "AS-test"; hasnt "keys never logged" "$out" "CK-test"
+has "OVH call flags" "$(grep ovhcloud "$CURL_LOG" | grep -v auth/time | head -1)" " --proto =https --max-redirs 0 "
+hasnt "OVH calls never follow" "$ARGV" " -L "
+reset_fake; out=$(run_ovh_env FAKE_SKEW=100); is "server clock offset applied" "$?" "0"
+reset_fake; out=$(run_ovh_env FAKE_AUTH_TIME=fail); is "/auth/time failure exits 1" "$?" "1"; has "/auth/time failure logged" "$out" "/auth/time"
 
 reset_fake
 out=$(PATH="$WORK/ovhbin:$PATH" CURL_LOG="$CURL_LOG" run_updater env FIREWALL_RULES=rule-a); is "GCP run with stub curl" "$?" "0"
