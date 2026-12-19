@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Update GCP firewall rules to allow this host's current public IP.
+# dynamic-ip-firewall: update GCP firewall rules to allow this host's current public IP.
 #
 # Required environment:
 #   CLOUDSDK_ACTIVE_CONFIG_NAME  gcloud configuration to use (selects account + project).
@@ -78,6 +78,7 @@ PUBLIC_IP=$(resolve_public_ip) || die "could not determine public IP from any of
 # happens to be a prefix of the cached one (1.2.3.4 vs 1.2.3.45) as unchanged.
 CACHED_IP=$(cat "$STATE_FILE" 2>/dev/null || true)
 if [[ $CACHED_IP == "$PUBLIC_IP" ]]; then
+  log "unchanged, nothing to do"
   exit 0
 fi
 

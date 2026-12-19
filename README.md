@@ -1,4 +1,6 @@
-# GCP Firewall Update for Dynamic IPs
+# dynamic-ip-firewall
+
+Renamed from gcp-firewall-dynamic-ip.
 
 A small script that keeps GCP firewall rules pointed at your current public IP, for hosts
 on a dynamic (ISP-assigned) address.
@@ -215,8 +217,8 @@ tests/run_tests.sh
 - Complete the service account setup above.
 - Clone the repository:
   ```bash
-  git clone https://github.com/karthicraghupathi/gcp-firewall-dynamic-ip.git /var/tasks/gcp-firewall-dynamic-ip
-  cd /var/tasks/gcp-firewall-dynamic-ip
+  git clone https://github.com/karthicraghupathi/dynamic-ip-firewall.git /var/tasks/dynamic-ip-firewall
+  cd /var/tasks/dynamic-ip-firewall
   ```
 - Edit `setup_env.sh` with your values and source it:
   ```bash
@@ -244,30 +246,30 @@ Install:
 sudo useradd --system --no-create-home --shell /usr/sbin/nologin gcpfw
 
 # Script
-sudo install -d /opt/gcp-firewall-dynamic-ip
-sudo install -m 0755 updater.sh /opt/gcp-firewall-dynamic-ip/updater.sh
+sudo install -d /opt/dynamic-ip-firewall
+sudo install -m 0755 updater.sh /opt/dynamic-ip-firewall/updater.sh
 
 # gcloud home and per-account env files
-sudo install -d -o gcpfw -g gcpfw -m 0750 /etc/gcp-firewall-dynamic-ip/gcloud
+sudo install -d -o gcpfw -g gcpfw -m 0750 /etc/dynamic-ip-firewall/gcloud
 printf 'FIREWALL_RULES="rule1 rule2"\n' \
-  | sudo tee /etc/gcp-firewall-dynamic-ip/account1.env > /dev/null
-sudo chmod 0640 /etc/gcp-firewall-dynamic-ip/account1.env
+  | sudo tee /etc/dynamic-ip-firewall/account1.env > /dev/null
+sudo chmod 0640 /etc/dynamic-ip-firewall/account1.env
 
 # Authenticate as the gcpfw user, into that gcloud home
-sudo -u gcpfw CLOUDSDK_CONFIG=/etc/gcp-firewall-dynamic-ip/gcloud \
+sudo -u gcpfw CLOUDSDK_CONFIG=/etc/dynamic-ip-firewall/gcloud \
   gcloud config configurations create account1
-sudo -u gcpfw CLOUDSDK_CONFIG=/etc/gcp-firewall-dynamic-ip/gcloud \
+sudo -u gcpfw CLOUDSDK_CONFIG=/etc/dynamic-ip-firewall/gcloud \
   CLOUDSDK_ACTIVE_CONFIG_NAME=account1 \
   gcloud auth activate-service-account --key-file=/path/to/key.json
-sudo -u gcpfw CLOUDSDK_CONFIG=/etc/gcp-firewall-dynamic-ip/gcloud \
+sudo -u gcpfw CLOUDSDK_CONFIG=/etc/dynamic-ip-firewall/gcloud \
   CLOUDSDK_ACTIVE_CONFIG_NAME=account1 \
   gcloud config set project [PROJECT_ID]
 
 # Units
-sudo install -m 0644 systemd/gcp-firewall-dynamic-ip@.service /etc/systemd/system/
-sudo install -m 0644 systemd/gcp-firewall-dynamic-ip@.timer   /etc/systemd/system/
+sudo install -m 0644 systemd/dynamic-ip-firewall@.service /etc/systemd/system/
+sudo install -m 0644 systemd/dynamic-ip-firewall@.timer   /etc/systemd/system/
 sudo systemctl daemon-reload
-sudo systemctl enable --now gcp-firewall-dynamic-ip@account1.timer
+sudo systemctl enable --now dynamic-ip-firewall@account1.timer
 ```
 
 #### Running as root instead
@@ -292,12 +294,12 @@ Then skip the `useradd` step, and drop `-u gcpfw` from the authentication comman
 keeping `CLOUDSDK_CONFIG` set:
 
 ```bash
-sudo CLOUDSDK_CONFIG=/etc/gcp-firewall-dynamic-ip/gcloud \
+sudo CLOUDSDK_CONFIG=/etc/dynamic-ip-firewall/gcloud \
   gcloud config configurations create account1
 ```
 
 > [!WARNING]
-> Keep `CLOUDSDK_CONFIG` at `/etc/gcp-firewall-dynamic-ip/gcloud` even as root. The unit
+> Keep `CLOUDSDK_CONFIG` at `/etc/dynamic-ip-firewall/gcloud` even as root. The unit
 > sets `ProtectHome=true`, which makes `/home`, `/root`, and `/run/user` unreadable to the
 > service **even when it runs as root**. Credentials written to `/root/.config/gcloud`
 > would be invisible, and the failure reads as an authentication error rather than a
@@ -309,16 +311,16 @@ The rest of the sandboxing still applies to a root service. `ProtectSystem=stric
 Add another account by creating another `.env` file and enabling another instance:
 
 ```bash
-sudo systemctl enable --now gcp-firewall-dynamic-ip@account2.timer
+sudo systemctl enable --now dynamic-ip-firewall@account2.timer
 ```
 
 Operate and inspect:
 
 ```bash
-systemctl list-timers 'gcp-firewall-dynamic-ip@*'
-systemctl start gcp-firewall-dynamic-ip@account1.service   # run once, now
-journalctl -u gcp-firewall-dynamic-ip@account1.service -f
-cat /var/lib/gcp-firewall-dynamic-ip/publicip-account1.txt
+systemctl list-timers 'dynamic-ip-firewall@*'
+systemctl start dynamic-ip-firewall@account1.service   # run once, now
+journalctl -u dynamic-ip-firewall@account1.service -f
+cat /var/lib/dynamic-ip-firewall/publicip-account1.txt
 ```
 
 The timer fires every 5 minutes with a 30-second randomized delay, and `Persistent=true`
@@ -336,13 +338,13 @@ If you are not on systemd:
 # shell needs to be bash; add this to the top of the crontab
 SHELL=/usr/bin/bash
 
-*/2 * * * * source /var/tasks/gcp-firewall-dynamic-ip/setup_env.sh && /var/tasks/gcp-firewall-dynamic-ip/updater.sh
+*/2 * * * * source /var/tasks/dynamic-ip-firewall/setup_env.sh && /var/tasks/dynamic-ip-firewall/updater.sh
 ```
 
 OR
 
 ```
-*/2 * * * * /usr/bin/bash -c "source /var/tasks/gcp-firewall-dynamic-ip/setup_env.sh && /var/tasks/gcp-firewall-dynamic-ip/updater.sh"
+*/2 * * * * /usr/bin/bash -c "source /var/tasks/dynamic-ip-firewall/setup_env.sh && /var/tasks/dynamic-ip-firewall/updater.sh"
 ```
 
 Under cron the cached-IP file is written next to the script, since `STATE_DIRECTORY` is

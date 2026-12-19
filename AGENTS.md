@@ -30,7 +30,7 @@ updater.sh
 
 ### Two invariants worth preserving
 
-**The cache is written last, and only on total success** (`updater.sh:90-92`). A partial
+**The cache is written last, and only on total success** (the cache write at the end of `updater.sh`). A partial
 or failed run leaves the cache untouched so the next invocation retries. Moving the
 cache write earlier — or writing it per-rule — would silently strand rules on a stale IP.
 
@@ -59,8 +59,8 @@ No code change.
 |---|---|
 | `updater.sh` | The entire program. Everything else is deployment or docs. |
 | `setup_env.sh` | Hand-edited env stub for manual/cron use. Meant to be `source`d, not executed. |
-| `systemd/gcp-firewall-dynamic-ip@.service` | Templated oneshot unit; hardened, runs as `gcpfw`, gets `StateDirectory`. |
-| `systemd/gcp-firewall-dynamic-ip@.timer` | Every 5 min, `Persistent=true`, 30 s jitter. |
+| `systemd/dynamic-ip-firewall@.service` | Templated oneshot unit; hardened, runs as `gcpfw`, gets `StateDirectory`. |
+| `systemd/dynamic-ip-firewall@.timer` | Every 5 min, `Persistent=true`, 30 s jitter. |
 | `README.md` | User-facing setup: service account, IAM role, gcloud configs, deployment. |
 | `.gitignore` | Excludes the cached-IP files (`publicip.txt`, `publicip-*.txt`). |
 | `docs/REGISTER.md` | Generated engineering register — see below. |
@@ -85,7 +85,7 @@ There is a test suite but no CI. Nothing runs these automatically, so run them
 yourself before committing. All verified working:
 
 ```bash
-tests/run_tests.sh                       # the suite; 23 assertions, all passing
+tests/run_tests.sh                       # the suite; 24 assertions, all passing
 bash -n updater.sh setup_env.sh          # syntax check
 shellcheck updater.sh setup_env.sh tests/run_tests.sh   # all clean as of 2026-09-01
 ```
@@ -93,7 +93,7 @@ shellcheck updater.sh setup_env.sh tests/run_tests.sh   # all clean as of 2026-0
 On a Linux deployment host:
 
 ```bash
-systemd-analyze verify systemd/gcp-firewall-dynamic-ip@.service   # not available on macOS
+systemd-analyze verify systemd/dynamic-ip-firewall@.service   # not available on macOS
 ```
 
 ### Testing updater.sh without touching real GCP
@@ -141,7 +141,7 @@ Add a test before changing behavior. The suite is fast and needs no credentials.
   not the service.
 - **`ProtectHome=true` hides `/root`, not just `/home`.** It also hides `/run/user`, and it
   applies even when the service runs as root. This is why `CLOUDSDK_CONFIG` points at
-  `/etc/gcp-firewall-dynamic-ip/gcloud` rather than a home directory. Moving it under
+  `/etc/dynamic-ip-firewall/gcloud` rather than a home directory. Moving it under
   `/root` makes the credentials invisible to the service, and the symptom is a gcloud
   authentication error rather than a permission error.
 - **Running as root is a documented alternative**, not a broken configuration. The `User=`
@@ -151,10 +151,10 @@ Add a test before changing behavior. The suite is fast and needs no credentials.
 ## Operational model
 
 - Single `main` branch, direct commits, no PR workflow or CI in the repo's history.
-- Remote: `github.com/karthicraghupathi/gcp-firewall-dynamic-ip`.
-- Deployment convention in the units: script at `/opt/gcp-firewall-dynamic-ip/`,
-  config and gcloud home at `/etc/gcp-firewall-dynamic-ip/`, state at
-  `/var/lib/gcp-firewall-dynamic-ip/`, running as the `gcpfw` user.
+- Remote: `github.com/karthicraghupathi/dynamic-ip-firewall`.
+- Deployment convention in the units: script at `/opt/dynamic-ip-firewall/`,
+  config and gcloud home at `/etc/dynamic-ip-firewall/`, state at
+  `/var/lib/dynamic-ip-firewall/`, running as the `gcpfw` user.
 - `README.md` is uppercase (renamed 2026-09-01); `license.txt` is still lowercase. On the
   case-insensitive macOS filesystem a case-only rename needs a temporary name in between
   (`git mv a a.tmp && git mv a.tmp A`), or the index keeps the old casing.

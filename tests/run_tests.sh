@@ -96,10 +96,11 @@ is "fresh run updates both rules" "$(calls | grep -c ' update ')" "2"
 
 # Second run against the same state dir must make no calls at all.
 : > "$WORK/calls"
-PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" CLOUDSDK_ACTIVE_CONFIG_NAME=testcfg \
+out=$(PATH="$WORK/bin:$PATH" CALLS="$WORK/calls" CLOUDSDK_ACTIVE_CONFIG_NAME=testcfg \
   STATE_DIRECTORY="$WORK/state" IP_RESOLVERS="file://$WORK/web/good" \
-  FIREWALL_RULES="rule-a rule-b" "$UPDATER" >/dev/null 2>&1
+  FIREWALL_RULES="rule-a rule-b" "$UPDATER" 2>&1)
 is "unchanged IP exits 0" "$?" "0"
+has "unchanged IP logs it" "$out" "unchanged, nothing to do"
 is "unchanged IP makes no gcloud calls" "$(calls | wc -l | tr -d ' ')" "0"
 
 out=$(run_updater env FIREWALL_RULES="rule-a" IP_RESOLVERS="file://$WORK/web/junk file://$WORK/web/good")
