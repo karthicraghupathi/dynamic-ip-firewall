@@ -215,6 +215,47 @@ run_stubbed HC_FAIL=1 SERVICE_RESULT=success HEALTHCHECK_URL=https://hc.test/uui
 hasnt "ping URL never in argv" "$(grep -v '^STDIN:' "$CURL_LOG")" "hc.test/uuid"
 has "ping uses https only" "$(grep -v '^STDIN:' "$CURL_LOG")" " --proto =https "
 
+echo "=== OVH resolver quorum ==="
+
+# Both resolvers answer the value under test.
+quorum_case() {
+  reset_fake
+  printf '%s\n' "$2" > "$FAKE_DIR/resolver-1"; printf '%s\n' "$2" > "$FAKE_DIR/resolver-2"
+  out=$(run_ovh_env); local rc=$?
+  if [[ $1 == public ]]; then has "$2 is public" "$out" "public IP is $2"
+  else is "$2 is private" "$rc" "1"; has "$2 is rejected" "$out" "no two resolvers agree"; fi
+}
+for ip in 100.63.255.255 100.128.0.0 172.15.255.255 172.32.0.0 223.255.255.255 203.0.113.7 198.51.100.22; do quorum_case public "$ip"; done
+for ip in 0.1.2.3 10.1.2.3 100.64.0.0 100.127.255.255 127.0.0.1 169.254.1.1 172.16.0.1 172.31.255.255 192.168.1.1 224.0.0.1 255.255.255.255; do quorum_case private "$ip"; done
+
+reset_fake; : > "$CURL_LOG"
+out=$(run_ovh_env); is "two agreeing resolvers exit 0" "$?" "0"; has "agreed IP logged" "$out" "public IP is 203.0.113.7"
+hasnt "resolver 3 is not asked" "$(cat "$CURL_LOG")" "resolver-3"
+has "OVH resolver calls carry -4" "$(grep resolver-1 "$CURL_LOG")" " -4 "
+has "OVH resolver calls carry https only" "$(grep resolver-1 "$CURL_LOG")" " --proto =https "
+
+reset_fake; printf '198.51.100.22\n' > "$FAKE_DIR/resolver-1"; printf '203.0.113.7\n' > "$FAKE_DIR/resolver-3"
+out=$(run_ovh_env); is "third resolver breaks a tie" "$?" "0"; has "tie IP" "$out" "public IP is 203.0.113.7"
+
+reset_fake; printf '198.51.100.22\n' > "$FAKE_DIR/resolver-2"
+out=$(run_ovh_env); is "disagreement exits 1" "$?" "1"; has "disagreement logged" "$out" "no two resolvers agree"
+
+reset_fake; printf '2001:db8::1\n' > "$FAKE_DIR/resolver-1"; printf '203.0.113.7\n' > "$FAKE_DIR/resolver-3"
+out=$(run_ovh_env); is "IPv6 answer is skipped" "$?" "0"; has "IPv6 skipped IP" "$out" "public IP is 203.0.113.7"
+
+reset_fake; printf '203.0.113.7\r\n' > "$FAKE_DIR/resolver-1"
+out=$(run_ovh_env); is "CRLF answer accepted" "$?" "0"; has "CRLF IP" "$out" "public IP is 203.0.113.7"
+
+reset_fake
+out=$(run_ovh_env IP_RESOLVERS="https://resolver-1.test/ https://resolver-1.test/"); is "one URL counts once" "$?" "1"; has "one URL logged" "$out" "no two resolvers agree"
+
+reset_fake; rm -f "$FAKE_DIR"/resolver-*
+out=$(run_ovh_env); is "no resolver answers exits 1" "$?" "1"; has "no answer logged" "$out" "no two resolvers agree"
+
+reset_fake
+out=$(PATH="$WORK/ovhbin:$PATH" CURL_LOG="$CURL_LOG" run_updater env FIREWALL_RULES=rule-a); is "GCP run with stub curl" "$?" "0"
+has "GCP resolver call carries -4" "$(cat "$CURL_LOG")" " -4 "
+
 echo
 printf '%d passed, %d failed\n' "$pass" "$fail"
 [[ $fail -eq 0 ]]

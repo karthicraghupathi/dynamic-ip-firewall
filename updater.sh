@@ -70,6 +70,44 @@ resolve_public_ip() {
   return 1
 }
 
+# Public means outside the eight ranges that cannot be a home address: 0/8, 10/8,
+# 100.64/10, 127/8, 169.254/16, 172.16/12, 192.168/16 and 224/4 up (which holds
+# 255.255.255.255). Documentation ranges count as public.
+is_public_ipv4() {
+  is_ipv4 "$1" || return 1
+  local a b
+  IFS=. read -r a b _ <<<"$1"
+  a=$((10#$a)); b=$((10#$b))
+  (( a == 0 || a == 10 || a == 127 || a >= 224 )) && return 1
+  (( a == 100 && b >= 64 && b <= 127 )) && return 1
+  (( a == 169 && b == 254 )) && return 1
+  (( a == 172 && b >= 16 && b <= 31 )) && return 1
+  (( a == 192 && b == 168 )) && return 1
+  return 0
+}
+
+# OVH mode: ask the resolvers in order and print the first public IPv4 that two
+# different URLs return. Stops asking once two agree.
+resolve_quorum_ip() {
+  local url ip seen=" " answers="" n
+  for url in $IP_RESOLVERS; do
+    [[ $seen == *" $url "* ]] && continue
+    seen+="$url "
+    ip=$(curl -4 -fsS --proto =https --max-time 10 "$url" 2>/dev/null | tr -d '[:space:]') || {
+      log "resolver $url failed; trying next"
+      continue
+    }
+    is_public_ipv4 "$ip" || { log "resolver $url returned no public IPv4 value; trying next"; continue; }
+    answers+="$ip"$'\n'
+    n=$(grep -cxF "$ip" <<<"$answers")
+    if (( n >= 2 )); then
+      printf '%s' "$ip"
+      return 0
+    fi
+  done
+  return 1
+}
+
 # --notify: called by ExecStopPost= on every run, so a failed run still pings.
 # Reads only HEALTHCHECK_URL and SERVICE_RESULT, validates nothing else and never
 # fails. The ping URL is itself the credential, so it goes to curl on stdin and
@@ -120,6 +158,9 @@ validate_ovh_env() {
 }
 
 run_ovh() {
+  local PUBLIC_IP
+  PUBLIC_IP=$(resolve_quorum_ip) || die "no two resolvers agree on a public IPv4 address (asked: $IP_RESOLVERS)"
+  log "public IP is $PUBLIC_IP"
   # scaffold: Task 7 replaces this line with the real run.
   log "ovh: sequences $OVH_SEQ_A $OVH_SEQ_B"
   exit 0
