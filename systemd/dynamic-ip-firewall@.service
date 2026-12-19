@@ -1,9 +1,10 @@
-# Template unit. The instance name (%i) is the gcloud configuration to use,
-# which also selects the account and project:
+# Template unit. The instance name (%i) picks the env file
+# /etc/dynamic-ip-firewall/%i.env. For GCP it is also the gcloud configuration,
+# which selects the account and project:
 #     systemctl enable --now dynamic-ip-firewall@account1.timer
 #
-# Run one instance per GCP account. Each gets its own env file and its own
-# cached-IP state file, so accounts never interfere with one another.
+# Run one instance per GCP account or per OVH firewall. Each gets its own env
+# file and its own state, so instances never interfere with one another.
 
 [Unit]
 Description=Update firewall rules with current public IP (instance: %i)
@@ -42,8 +43,9 @@ Environment=CLOUDSDK_CORE_DISABLE_USAGE_REPORTING=true
 # A missing file stops the unit before ExecStopPost runs, so no ping is sent.
 EnvironmentFile=/etc/dynamic-ip-firewall/%i.env
 
-# Creates and passes /var/lib/dynamic-ip-firewall as $STATE_DIRECTORY,
-# where updater.sh caches the last successfully applied IP.
+# Creates and passes /var/lib/dynamic-ip-firewall as $STATE_DIRECTORY. GCP
+# caches the last applied IP there (publicip-<config>.txt). OVH keeps its lock
+# there (ovh-<OVH_IP>.lock).
 StateDirectory=dynamic-ip-firewall
 StateDirectoryMode=0750
 
@@ -53,7 +55,8 @@ ExecStart=/opt/dynamic-ip-firewall/updater.sh
 # HEALTHCHECK_URL, or HEALTHCHECK_URL/fail on failure, and always exits 0.
 ExecStopPost=/opt/dynamic-ip-firewall/updater.sh --notify
 
-# One OVH run stops at OVH_RUN_DEADLINE (240 s by default), well inside this.
+# One OVH run stops at OVH_RUN_DEADLINE (240 s by default, 270 s at most),
+# which leaves room for one last capped call and --notify.
 TimeoutStartSec=5min
 
 # gcloud writes its own logs and cache beneath CLOUDSDK_CONFIG.

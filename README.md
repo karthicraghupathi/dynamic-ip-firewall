@@ -53,7 +53,7 @@ OVH mode has no cache. It reads the firewall on every run, so a permit that goes
 6. Clean up the other slot  only now delete a stale or duplicate rule
 ```
 
-OVH rules cannot be edited, so a change is a create plus a delete. The new permit goes live before the old one is deleted. A rule in either owned sequence that this tool did not make (another port, a deny, a `sourcePort`, a `tcpOption`) is *foreign*. The run refuses and exits non-zero without touching anything. The same happens when the firewall is off or not `ok`, when OVH answers anything unexpected (including 429), or when no two resolvers agree.
+OVH rules cannot be edited, so a change is a create plus a delete. When a slot is free (absent or being removed), the new permit goes live before the old rule is deleted. When no slot is free, the stale permit is deleted first and the new one is created in its place. That happens when both slots hold stale permits, or one holds an open rule and the other a stale permit. It costs no access, because a stale permit does not admit your new IP. A rule in either owned sequence that this tool did not make (another port, a deny, a `sourcePort`, a `tcpOption`) is *foreign*. The run refuses and exits non-zero without touching anything. The same happens when the firewall is off or not `ok`, when OVH answers anything unexpected (including 429), or when no two resolvers agree.
 
 Creation and deletion are asynchronous. A run polls every `OVH_POLL_INTERVAL` seconds and gives up at `OVH_RUN_DEADLINE` seconds from its start, exiting non-zero. An interrupted run is safe: the next run polls a pending permit until it is ok and never deletes it.
 
@@ -85,8 +85,8 @@ EOF
 | `OVH_SEQUENCES` | Exactly two different integers from 0 to 18 with no leading zeros, such as `"1 5"`. The first is used first. |
 | `HEALTHCHECK_URL` | Required in OVH mode. An `https://` URL with no quote, backslash or whitespace. |
 | `OVH_ADOPT_OPEN` | Unset, `verify` or `1`. Used only for the handover below. |
-| `OVH_RUN_DEADLINE` | Seconds a run may take. Default 240. |
-| `OVH_POLL_INTERVAL` | Seconds between polls. Default 5. |
+| `OVH_RUN_DEADLINE` | Seconds a run may take, from 1 to 270. Default 240. No write starts after it, and each OVH call's timeout is capped by the time left. |
+| `OVH_POLL_INTERVAL` | Seconds between polls. Default 5. 0 is for tests only. |
 | `OVH_API_BASE` | Default `https://api.us.ovhcloud.com/1.0`. |
 
 The port is fixed at 22. Start runs only through systemd (`systemctl start dynamic-ip-firewall@ovh1.service`), never by running the script as root, so the state directory and the lock stay owned by `gcpfw`. Two instances on the same `OVH_IP` share one lock and run one after the other.
@@ -431,7 +431,7 @@ catches up a run missed while the machine was off.
 
 ### Automation with cron
 
-If you are not on systemd:
+Cron is for GCP mode only, on hosts without systemd. OVH mode runs only through the systemd unit, with the `0600` env file under `/etc/dynamic-ip-firewall` (see [OVH env file](#ovh-env-file)), because only the unit's `ExecStopPost=` sends the failure signal.
 
 ```
 # shell needs to be bash; add this to the top of the crontab

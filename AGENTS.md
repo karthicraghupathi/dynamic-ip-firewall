@@ -20,7 +20,8 @@ The whole product is `updater.sh` plus deployment scaffolding.
 ## Architecture
 
 One script, one linear flow per provider. There are no modules or indirection to trace.
-`updater.sh --notify` and `--ovh-sign` are dispatched before anything else (see Gotchas).
+`updater.sh --notify` and `--ovh-sign` are dispatched before `PROVIDER` is read or anything is
+validated (see Gotchas).
 
 GCP flow:
 
@@ -88,12 +89,12 @@ No code change.
 |---|---|
 | `updater.sh` | The entire program. Everything else is deployment or docs. |
 | `tests/fake_curl.sh` | A curl replacement with a fake OVH API and resolvers. Copied to `$WORK/ovhbin/curl` by the tests. Never sourced. |
-| `setup_env.sh` | Hand-edited env stub for manual/cron use. Meant to be `source`d, not executed. |
+| `setup_env.sh` | Hand-edited env stub for manual/cron use, GCP only. Meant to be `source`d, not executed. OVH mode runs only through the unit. |
 | `systemd/dynamic-ip-firewall@.service` | Templated oneshot unit, hardened, runs as `gcpfw`, gets `StateDirectory`, `TimeoutStartSec=5min` and `ExecStopPost` running `--notify`. |
 | `systemd/dynamic-ip-firewall@.timer` | Every 5 min, `Persistent=true`, 30 s jitter. |
 | `README.md` | User-facing setup: OVH mode and key rights, service account, IAM role, gcloud configs, deployment. |
 | `docs/specs/` | The design spec for OVH mode and the rename. Read it before changing OVH behavior. |
-| `.gitignore` | Excludes the cached-IP files (`publicip.txt`, `publicip-*.txt`). |
+| `.gitignore` | Excludes the cached-IP files (`publicip.txt`, `publicip-*.txt`) and the OVH lock (`ovh-*.lock`). |
 | `docs/REGISTER.md` | Generated engineering register — see below. |
 
 ## Environment contract
@@ -127,7 +128,8 @@ Required for OVH:
 Optional for OVH:
 
 - `OVH_ADOPT_OPEN`: unset, `verify` or `1`. Handover of an open rule (README).
-- `OVH_RUN_DEADLINE` (default 240) and `OVH_POLL_INTERVAL` (default 5), whole seconds.
+- `OVH_RUN_DEADLINE` (default 240, 1 to 270) and `OVH_POLL_INTERVAL` (default 5, 0 for tests only),
+  whole seconds.
 - `OVH_API_BASE`: default `https://api.us.ovhcloud.com/1.0`.
 
 The port is fixed at 22. `CLOUDSDK_ACTIVE_CONFIG_NAME` and `FIREWALL_RULES` are not read in OVH mode.
@@ -138,7 +140,7 @@ There is a test suite but no CI. Nothing runs these automatically, so run them
 yourself before committing. All verified working:
 
 ```bash
-tests/run_tests.sh                       # the suite; 308 assertions, all passing as of 2026-12-19, needs jq and flock
+tests/run_tests.sh                       # the suite; 350 assertions, all passing as of 2026-12-19, needs jq and flock
 bash -n updater.sh setup_env.sh          # syntax check
 shellcheck updater.sh setup_env.sh tests/*.sh   # all clean as of 2026-12-19
 ```
@@ -177,11 +179,16 @@ Add a test before changing behavior. The suite is fast and needs no credentials.
 
 - **Rule states.** An OVH rule is `ok`, `creationPending` or `removalPending`. A new rule is
   live only at `ok`. OVH refuses to delete a pending rule, so poll it to `ok` first. A 404 right
-  after a POST means "not visible yet". Any other state aborts, deleting nothing.
+  after a POST means "not visible yet". Any other state aborts, deleting nothing. While a new
+  permit is awaited, anything but our pending permit or a 404 aborts. A pending rule that goes
+  before its delete counts as deleted, and one that turns foreign aborts. Any 2xx answer to a
+  POST or DELETE is success.
+- **Deadline.** No POST, DELETE or `/auth/time` call starts after `OVH_RUN_DEADLINE`. Each OVH
+  call's curl timeouts are capped by the time left, never below 1 s.
 - **OVH keys go to curl on `-H @-`, never argv.** The ping URL goes on `-K -`. Response bodies
   are never logged. Never add `-L` or `-f` to an OVH call: `-f` hides the HTTP code.
-- **`--notify` and `--ovh-sign` are dispatched first**, before `PROVIDER` is read or any
-  variable is checked, so a broken env file still produces a `/fail` ping. `--notify` never
+- **`--notify` and `--ovh-sign` are dispatched before `PROVIDER` is read or anything is
+  validated**, so a broken env file still produces a `/fail` ping. `--notify` never
   calls `die` and always exits 0. `--ovh-sign` is test-only.
 - **`ovh_call` and `classify_slot` set globals** (`OVH_STATUS`, `OVH_BODY`, `CLASS_<n>`,
   `STATE_<n>`). Never call them inside `$( )`, or the globals are lost with the subshell.
@@ -193,7 +200,6 @@ Add a test before changing behavior. The suite is fast and needs no credentials.
   first stale slot, first of two current rules kept.
 - **Public repo.** Docs, tests and examples use only `198.51.100.0/24`, `203.0.113.0/24`,
   `2001:db8::/32` and `*.test` names.
-
 - **`log()` must not go back to `date -Is`.** That short form is GNU-only; on macOS/BSD it
   fails and leaves every log line unprefixed, and `set -e` does not catch it because the
   failure happens inside a `$( )` in a `printf` argument. The explicit
