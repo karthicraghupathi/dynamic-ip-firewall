@@ -2,7 +2,9 @@
 #
 # dynamic-ip-firewall: keep firewall rules (GCP or OVH) open to this host's current public IP.
 #
-# PROVIDER selects the mode: gcp (default) or ovh. `--notify` pings
+# PROVIDER selects the mode: gcp (default) or ovh. The OVH_* variables, OVH_ADOPT_OPEN
+# and HEALTHCHECK_URL are described in README.md and AGENTS.md. The "cache written
+# last" paragraph below is GCP mode. `--notify` pings
 # HEALTHCHECK_URL and exits 0 (used by ExecStopPost=). OVH mode keeps one live
 # permit for this host's IP in two owned rule sequences, under a lock per OVH_IP.
 #
@@ -93,8 +95,8 @@ resolve_quorum_ip() {
   for url in $IP_RESOLVERS; do
     [[ $seen == *" $url "* ]] && continue
     seen+="$url "
-    need_time "resolver $url"
-    left=$(time_left)  # at least 1 after need_time
+    left=$(time_left)  # one read, so the timeout cannot become 0 (no limit)
+    (( left > 0 )) || die "ovh: deadline passed before resolver $url"
     (( left < 10 )) || left=10
     ip=$(curl -4 -fsS --proto =https --connect-timeout "$left" --max-time "$left" "$url" 2>/dev/null | tr -d '[:space:]') || {
       log "resolver $url failed; trying next"
@@ -108,7 +110,7 @@ resolve_quorum_ip() {
       return 0
     fi
   done
-  return 1
+  die "no two resolvers agree on a public IPv4 address (asked: $IP_RESOLVERS)"
 }
 
 # --notify: called by ExecStopPost= on every run, so a failed run still pings.
@@ -344,7 +346,7 @@ delete_slot() {
 run_ovh() {
   local PUBLIC_IP fw s c st current="" target="" other changed=0
   OVH_FW="/ip/${OVH_IP}%2F32/firewall/$OVH_IP"
-  PUBLIC_IP=$(resolve_quorum_ip) || die "no two resolvers agree on a public IPv4 address (asked: $IP_RESOLVERS)"
+  PUBLIC_IP=$(resolve_quorum_ip) || exit 1  # it logged why
   log "public IP is $PUBLIC_IP"
   ovh_time_offset
 

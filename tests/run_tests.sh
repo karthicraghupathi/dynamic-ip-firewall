@@ -534,6 +534,8 @@ is "deadline: rule 1 still present" "$(rule_is 1)" "ok 198.51.100.22/32"
 reset_fake; seed_rule 1 198.51.100.22/32; hold_lock 1
 out=$(run_ovh_env OVH_RUN_DEADLINE=2 FAKE_SLEEP="resolver-1.test/ 2"); is "no time left after the lock exits 1" "$?" "1"
 has "no time left after the lock is logged" "$out" "deadline passed before resolver"
+hasnt "deadline in a resolver adds no second error" "$out" "no two resolvers agree"
+hasnt "deadline: no curl runs without a limit" "$(cat "$CURL_LOG")" "--max-time 0"
 hasnt "no time left after the lock: later resolvers not asked" "$(cat "$CURL_LOG")" "resolver-2.test"
 hasnt "no time left after the lock: no OVH call" "$(cat "$CURL_LOG")" "ovhcloud"
 is "no time left after the lock writes nothing" "$(writes)" ""

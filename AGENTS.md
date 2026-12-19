@@ -93,6 +93,7 @@ No code change.
 | `systemd/dynamic-ip-firewall@.service` | Templated oneshot unit, hardened, runs as `gcpfw`, gets `StateDirectory`, `TimeoutStartSec=5min` and `ExecStopPost` running `--notify`. |
 | `systemd/dynamic-ip-firewall@.timer` | Every 5 min, `Persistent=true`, 30 s jitter. |
 | `README.md` | User-facing setup: OVH mode and key rights, service account, IAM role, gcloud configs, deployment. |
+| `docs/plans/` | The build plans, one per phase. |
 | `docs/specs/` | The design spec for OVH mode and the rename. Read it before changing OVH behavior. |
 | `.gitignore` | Excludes the cached-IP files (`publicip.txt`, `publicip-*.txt`) and the OVH lock (`ovh-*.lock`). |
 | `docs/REGISTER.md` | Generated engineering register — see below. |
@@ -140,7 +141,7 @@ There is a test suite but no CI. Nothing runs these automatically, so run them
 yourself before committing. All verified working:
 
 ```bash
-tests/run_tests.sh                       # the suite; 369 assertions, all passing as of 2026-12-19, needs jq and flock
+tests/run_tests.sh                       # the suite; 371 assertions, all passing as of 2026-12-19, needs jq and flock
 bash -n updater.sh setup_env.sh          # syntax check
 shellcheck updater.sh setup_env.sh tests/*.sh   # all clean as of 2026-12-19
 ```
@@ -183,8 +184,8 @@ Add a test before changing behavior. The suite is fast and needs no credentials.
   permit is awaited, anything but our pending permit or a 404 aborts. A pending rule that goes
   before its delete counts as deleted, and one that turns foreign aborts. Any 2xx answer to a
   POST or DELETE is success.
-- **Deadline.** No POST, DELETE or `/auth/time` call starts after `OVH_RUN_DEADLINE`. Each OVH
-  call's curl timeouts are capped by the time left, never below 1 s.
+- **Deadline.** No resolver call, POST, DELETE or `/auth/time` call starts after `OVH_RUN_DEADLINE`. Each
+  resolver and OVH call's curl timeouts are capped by the time left, never below 1 s.
 - **OVH keys go to curl on `-H @-`, never argv.** The ping URL goes on `-K -`. Response bodies
   are never logged. Never add `-L` or `-f` to an OVH call: `-f` hides the HTTP code.
 - **`--notify` and `--ovh-sign` are dispatched before `PROVIDER` is read or anything is
@@ -196,8 +197,9 @@ Add a test before changing behavior. The suite is fast and needs no credentials.
   The lock uses fixed fd 9.
 - **A missing env file stops the unit before `ExecStopPost`**, so no ping is sent. Only the
   healthchecks.io missed-ping alert catches it.
-- **`OVH_SEQUENCES` order is the slot choice.** Always the first in order: first absent slot,
-  first stale slot, first of two current rules kept.
+- **`OVH_SEQUENCES` order is the slot choice.** The permit goes in the first slot in order that is
+  absent, else removing, else stale. Of two current rules the first is kept. Step 6 also deletes an open
+  rule when `OVH_ADOPT_OPEN=1`, after the permit is live.
 - **Public repo.** Docs, tests and examples use only `198.51.100.0/24`, `203.0.113.0/24`,
   `2001:db8::/32` and `*.test` names.
 - **`log()` must not go back to `date -Is`.** That short form is GNU-only; on macOS/BSD it

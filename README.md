@@ -50,12 +50,13 @@ OVH mode has no cache. It reads the firewall on every run, so a permit that goes
 4. Classify both slots      the two sequences in OVH_SEQUENCES: absent, removing, ours-current,
                             ours-stale, open or foreign
 5. Make the permit live     create it in a free or stale slot and poll until it is ok
-6. Clean up the other slot  delete a stale or duplicate rule once the permit is ok
+6. Clean up the other slot  delete a stale or duplicate rule once the permit is ok.
+                            With OVH_ADOPT_OPEN=1 it also deletes an open rule then
 ```
 
 OVH rules cannot be edited, so a change is a create plus a delete. When a slot is free (absent or being removed), the new permit goes live before the old rule is deleted. When no slot is free, the stale permit is deleted first and the new one is created in its place. That happens when both slots hold stale permits, or one holds an open rule and the other a stale permit. It costs no access, because a stale permit does not admit your new IP. A rule in either owned sequence that this tool did not make (another port, a deny, a `sourcePort`, a `tcpOption`) is *foreign*. The run refuses and exits non-zero without touching anything. The same happens when the firewall is off or not `ok`, when OVH answers anything unexpected (including 429), or when no two resolvers agree.
 
-Creation and deletion are asynchronous. A run polls every `OVH_POLL_INTERVAL` seconds and gives up at `OVH_RUN_DEADLINE` seconds from its start, exiting non-zero. An interrupted run is safe: the next run polls a pending permit until it is ok and never deletes it.
+Creation and deletion are asynchronous. A run polls every `OVH_POLL_INTERVAL` seconds and gives up at `OVH_RUN_DEADLINE` seconds from its start, exiting non-zero. An interrupted run is safe: the next run polls a pending permit until it is ok. It never deletes a pending permit for the current IP. A pending stale permit is polled to ok and then deleted.
 
 > [!IMPORTANT]
 > OVH applies rules in sequence order. Put the two owned sequences below any rule that could match tcp 22 from your IP. A permit that is `ok` only means the rule exists, not that SSH works. The firewall is stateless, so keep a `tcp established` permit if live sessions must survive a swap. That rule is yours, not this tool's.
@@ -85,7 +86,7 @@ EOF
 | `OVH_SEQUENCES` | Exactly two different integers from 0 to 18 with no leading zeros, such as `"1 5"`. The first is used first. Sequence 19 is left for the deny-all rule, so sequences stop at 18. |
 | `HEALTHCHECK_URL` | Required in OVH mode. An `https://` URL with no quote, backslash or whitespace. |
 | `OVH_ADOPT_OPEN` | Unset, `verify` or `1`. Used only for the handover below. |
-| `OVH_RUN_DEADLINE` | Seconds a run may take, from 1 to 270. Default 240. No write starts after it, and each OVH call's timeout is capped by the time left. |
+| `OVH_RUN_DEADLINE` | Seconds a run may take, from 1 to 270. Default 240. No resolver call or write starts after it, and each resolver and OVH call's timeout is capped by the time left. |
 | `OVH_POLL_INTERVAL` | Seconds between polls, from 0 to 999. Default 5. 0 is for tests only. |
 | `OVH_API_BASE` | Default `https://api.us.ovhcloud.com/1.0`. |
 
@@ -283,7 +284,7 @@ gcloud config configurations list
 | `PROVIDER` | `gcp` | `gcp` or `ovh`. |
 | `HEALTHCHECK_URL` | unset | An `https://` ping URL. With it unset nothing is pinged. See [Failure signal](#failure-signal). |
 | `STATE_DIRECTORY` | the script's own directory | Where the GCP cached-IP file and the OVH lock file are written. systemd sets this automatically. |
-| `IP_RESOLVERS` | `https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com` | Space-separated URLs that each return a bare IPv4 address, tried in order. |
+| `IP_RESOLVERS` | `https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com` | Space-separated URLs that each return a bare IPv4 address, tried in order. Do not put credentials in these URLs, because they are logged. |
 
 The cache file is named per configuration — `publicip-<CLOUDSDK_ACTIVE_CONFIG_NAME>.txt` —
 so accounts never overwrite each other's state. These files are gitignored.
