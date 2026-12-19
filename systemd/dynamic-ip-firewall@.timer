@@ -1,6 +1,6 @@
 [Unit]
 Description=Periodically update GCP firewall rules with current public IP (config: %i)
-Documentation=https://github.com/karthicraghupathi/gcp-firewall-dynamic-ip
+Documentation=https://github.com/karthicraghupathi/dynamic-ip-firewall
 
 [Timer]
 # Every 5 minutes on the wall clock.
