@@ -457,6 +457,7 @@ hold_lock() {
   ( exec 9>"$lock"; flock 9; : > "$WORK/ready"; exec sleep "$1" ) &
   LOCK_HOLDER_PID=$!
   for _ in $(seq 50); do [[ -e $WORK/ready ]] && break; sleep 0.1; done
+  [[ -e $WORK/ready ]] || bad "lock holder $LOCK_HOLDER_PID took the lock" "$WORK/ready exists" "never appeared"
 }
 
 reset_fake; hold_lock 5

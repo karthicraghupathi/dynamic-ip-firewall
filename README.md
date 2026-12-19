@@ -2,17 +2,20 @@
 
 Renamed from gcp-firewall-dynamic-ip.
 
-A small script that keeps GCP firewall rules pointed at your current public IP, for hosts
-on a dynamic (ISP-assigned) address.
+A small script that keeps firewall rules pointed at your current public IP, for hosts
+on a dynamic (ISP-assigned) address. It supports two providers: GCP firewall rules (the
+default) and an OVH IP firewall (see [OVH mode](#ovh-mode)).
 
-It resolves this host's public IP, compares it against a cached value, and — only when the
-IP has actually changed — rewrites `--source-ranges` on the firewall rules you name to
+In GCP mode it resolves this host's public IP, compares it against a cached value, and, only when the
+IP has actually changed, rewrites `--source-ranges` on the firewall rules you name to
 `<your-ip>/32`. When nothing changed it makes no API calls at all.
 
 Supports multiple GCP accounts side by side: each gets its own gcloud configuration, its
 own rule list, and its own cached-IP file.
 
 ## How it works
+
+This section is GCP mode.
 
 ```
 1. Resolve public IP        try each URL in IP_RESOLVERS until one returns a valid IPv4
@@ -33,6 +36,98 @@ retries rather than recording a partial update as done.
 Both directions are supported. Ingress rules have `sourceRanges` and egress rules have
 `destinationRanges`, so the script reads each rule's direction and passes the matching
 flag. You can mix both in `FIREWALL_RULES` without labelling them.
+
+## OVH mode
+
+`PROVIDER=ovh` keeps one tcp port 22 permit from `<your-ip>/32` on an OVH IP firewall. It is for a server that allows SSH only from your home IP at the OVH edge firewall, with key-only SSH and fail2ban on the host. The examples use `198.51.100.10` for the protected server and `203.0.113.7` for your home IP.
+
+OVH mode has no cache. It reads the firewall on every run, so a permit that goes missing comes back without an IP change. It needs `jq` and `flock` as well as `curl`.
+
+```
+1. Validate and lock        check every variable, then take a lock per OVH_IP
+2. Resolve public IP        two different resolvers must agree on a public IPv4
+3. Read the firewall        it must be enabled with state ok, else touch nothing
+4. Classify both slots      the two sequences in OVH_SEQUENCES: absent, removing, ours-current,
+                            ours-stale, open or foreign
+5. Make the permit live     create it in a free or stale slot and poll until it is ok
+6. Clean up the other slot  only now delete a stale or duplicate rule
+```
+
+OVH rules cannot be edited, so a change is a create plus a delete. The new permit goes live before the old one is deleted. A rule in either owned sequence that this tool did not make (another port, a deny, a `sourcePort`, a `tcpOption`) is *foreign*. The run refuses and exits non-zero without touching anything. The same happens when the firewall is off or not `ok`, when OVH answers anything unexpected (including 429), or when no two resolvers agree.
+
+Creation and deletion are asynchronous. A run polls every `OVH_POLL_INTERVAL` seconds and gives up at `OVH_RUN_DEADLINE` seconds from its start, exiting non-zero. An interrupted run is safe: the next run polls a pending permit until it is ok and never deletes it.
+
+> [!IMPORTANT]
+> OVH applies rules in sequence order. Put the two owned sequences below any rule that could match tcp 22 from your IP. A permit that is `ok` only means the rule exists, not that SSH works. The firewall is stateless, so keep a `tcp established` permit if live sessions must survive a swap. That rule is yours, not this tool's.
+
+### OVH env file
+
+Create `/etc/dynamic-ip-firewall/<instance>.env`, mode `0600`, owner `root:root`. It holds credentials. systemd reads it as root before it drops to the service user.
+
+```bash
+sudo install -m 0600 -o root -g root /dev/null /etc/dynamic-ip-firewall/ovh1.env
+sudo tee /etc/dynamic-ip-firewall/ovh1.env > /dev/null <<'EOF'
+PROVIDER=ovh
+OVH_APPLICATION_KEY=...
+OVH_APPLICATION_SECRET=...
+OVH_CONSUMER_KEY=...
+OVH_IP=198.51.100.10
+OVH_SEQUENCES="1 5"
+HEALTHCHECK_URL=https://hc-ping.com/<uuid>
+EOF
+```
+
+| Variable | Meaning |
+|---|---|
+| `PROVIDER` | `gcp` (default) or `ovh`. Any other value exits non-zero. |
+| `OVH_APPLICATION_KEY`, `OVH_APPLICATION_SECRET`, `OVH_CONSUMER_KEY` | The OVH API credentials. Required. They go to curl on stdin and never appear in argv or logs. |
+| `OVH_IP` | The protected IPv4 address. |
+| `OVH_SEQUENCES` | Exactly two different integers from 0 to 18 with no leading zeros, such as `"1 5"`. The first is used first. |
+| `HEALTHCHECK_URL` | Required in OVH mode. An `https://` URL with no quote, backslash or whitespace. |
+| `OVH_ADOPT_OPEN` | Unset, `verify` or `1`. Used only for the handover below. |
+| `OVH_RUN_DEADLINE` | Seconds a run may take. Default 240. |
+| `OVH_POLL_INTERVAL` | Seconds between polls. Default 5. |
+| `OVH_API_BASE` | Default `https://api.us.ovhcloud.com/1.0`. |
+
+The port is fixed at 22. Start runs only through systemd (`systemctl start dynamic-ip-firewall@ovh1.service`), never by running the script as root, so the state directory and the lock stay owned by `gcpfw`. Two instances on the same `OVH_IP` share one lock and run one after the other.
+
+### The OVH API key
+
+Create a classic OVH application key and a consumer key with no expiry and exactly these rights, shown for `198.51.100.10` and sequences 1 and 5:
+
+- `GET /ip/198.51.100.10%2F32/firewall/198.51.100.10`
+- `GET /ip/198.51.100.10%2F32/firewall/198.51.100.10/rule/1` and `.../rule/5`
+- `DELETE /ip/198.51.100.10%2F32/firewall/198.51.100.10/rule/1` and `.../rule/5`
+- `POST /ip/198.51.100.10%2F32/firewall/198.51.100.10/rule`
+
+`/auth/time` needs no right. Before you create the key, check which path form OVH accepts in access rules, `%2F32` or `/32`. The tool signs and sends `%2F32`, so a rule written the other way fails with 403.
+
+A leaked key cannot delete the deny rule, disable the firewall or touch another IP. It can still POST new rules at any free sequence, including a broad permit, because OVH cannot scope a POST by its body. Accept that risk only with key-only SSH and fail2ban behind it, and keep the key in the `0600` env file.
+
+### Failure signal
+
+A failed run otherwise reaches only the journal. You would learn of it at the next IP change, as a lockout. So the unit runs `updater.sh --notify` from `ExecStopPost=` after every run. It pings `HEALTHCHECK_URL` on success and `HEALTHCHECK_URL/fail` on failure. It always exits 0. A trailing slash on the URL is handled, and a query string stays at the end. The URL is a credential, so it goes to curl on stdin.
+
+Create one check per instance on healthchecks.io with period 5 minutes and grace 10 minutes. Route the alerts there. It alerts on a `/fail` ping and when pings stop, which covers a dead timer or host.
+
+`HEALTHCHECK_URL` is optional for GCP. With it unset nothing is pinged.
+
+> [!NOTE]
+> A missing env file stops the unit before `--notify` can read it, so no ping is sent. Only the missed-ping alert catches that.
+
+### Handover from an open SSH rule
+
+This moves an existing open SSH rule under the tool. While the open rule exists, a working SSH login proves nothing about the new permit. The proof is the source address.
+
+1. Put the open rule in one of the two owned sequences. Set `OVH_ADOPT_OPEN=verify` and enable the timer. Runs create the permit for your IP and keep the open rule. The log says `handover pending`.
+2. SSH in from the machine you really use. On the server run `echo $SSH_CONNECTION` and compare the first address with the permit's address in the log. If they differ, stop. The updater host and your SSH client leave through different IPs.
+3. With that session still open, set `OVH_ADOPT_OPEN=1`. The next run deletes the open rule.
+4. Open a second, new SSH login. If it fails, use the first session to re-add the open rule, or use the break-glass below.
+5. Unset `OVH_ADOPT_OPEN`.
+
+### Break-glass
+
+If the tool cannot restore access, add a permit in the OVH control panel (Network, Edge Network Firewall) from any browser, or use the VPS's KVM console.
 
 ## Setup Service Account
 
@@ -174,7 +269,7 @@ gcloud config configurations list
 
 ## Environment Variables
 
-**Required:**
+**Required for GCP (the OVH variables are in [OVH mode](#ovh-env-file)):**
 
 | Variable | Meaning |
 |---|---|
@@ -185,6 +280,8 @@ gcloud config configurations list
 
 | Variable | Default | Meaning |
 |---|---|---|
+| `PROVIDER` | `gcp` | `gcp` or `ovh`. |
+| `HEALTHCHECK_URL` | unset | An `https://` ping URL. With it unset nothing is pinged. See [Failure signal](#failure-signal). |
 | `STATE_DIRECTORY` | the script's own directory | Where the cached-IP file is written. systemd sets this automatically. |
 | `IP_RESOLVERS` | `https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com` | Space-separated URLs that each return a bare IPv4 address, tried in order. |
 
@@ -203,8 +300,9 @@ be `source`d, not executed.
 
 ## Tests
 
-`tests/run_tests.sh` covers the script end to end with a stubbed `gcloud` and fixture
-resolvers. It makes no API calls and needs no credentials.
+`tests/run_tests.sh` covers the script end to end with a stubbed `gcloud`, a stub `curl`
+that plays the OVH API, and fixture resolvers. It makes no API calls and needs no
+credentials. It needs `jq` and `flock` (on macOS, `flock` comes from Homebrew).
 
 ```bash
 tests/run_tests.sh
@@ -234,8 +332,9 @@ determined or if any rule fails to update.
 
 ### Automation with systemd (recommended)
 
-The `systemd/` directory contains a templated service and timer. The instance name is the
-gcloud configuration name, so you run one timer per GCP account. systemd provides the
+The `systemd/` directory contains a templated service and timer. For GCP the instance name
+is the gcloud configuration name, so you run one timer per GCP account. For OVH the instance
+name is only a label for the env file. Env files are `0600 root:root`. systemd provides the
 state directory, keeps logs in the journal, and runs the updater as an unprivileged user
 under a hardened sandbox.
 
@@ -253,7 +352,7 @@ sudo install -m 0755 updater.sh /opt/dynamic-ip-firewall/updater.sh
 sudo install -d -o gcpfw -g gcpfw -m 0750 /etc/dynamic-ip-firewall/gcloud
 printf 'FIREWALL_RULES="rule1 rule2"\n' \
   | sudo tee /etc/dynamic-ip-firewall/account1.env > /dev/null
-sudo chmod 0640 /etc/dynamic-ip-firewall/account1.env
+sudo chmod 0600 /etc/dynamic-ip-firewall/account1.env   # root:root, read by systemd as root
 
 # Authenticate as the gcpfw user, into that gcloud home
 sudo -u gcpfw CLOUDSDK_CONFIG=/etc/dynamic-ip-firewall/gcloud \
