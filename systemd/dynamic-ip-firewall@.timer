@@ -1,5 +1,5 @@
 [Unit]
-Description=Periodically update GCP firewall rules with current public IP (config: %i)
+Description=Periodically update firewall rules with current public IP (instance: %i)
 Documentation=https://github.com/karthicraghupathi/dynamic-ip-firewall
 
 [Timer]
